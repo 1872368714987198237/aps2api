@@ -219,10 +219,23 @@ where
                         Ok(mut v) => {
                             let mut events = Vec::new();
                             extract(&mut v, &mut events);
+                            // The batchGraphql endpoint does not guarantee
+                            // closing the HTTP response promptly after the
+                            // final chunk — waiting for EOF can hang until
+                            // the transport timeout. A real finishReason
+                            // (proto `*_UNSPECIFIED` is already filtered by
+                            // the extractor) is the end of the answer: send
+                            // this object's events, then drop the response
+                            // (RST_STREAM on HTTP/2, which also stops any
+                            // trailing generation).
+                            let finished = events.iter().any(|e| matches!(e, Ev::Finish(_)));
                             for ev in events {
                                 if tx.send(ev).await.is_err() {
                                     return;
                                 }
+                            }
+                            if finished {
+                                return;
                             }
                         }
                         Err(e) => {
@@ -700,6 +713,28 @@ mod tests {
             }
             assert!(rx.recv().await.is_none(), "split at byte {split}");
         }
+    }
+
+    #[tokio::test]
+    async fn concat_pump_stops_at_a_real_finish_reason() {
+        // The cookie endpoint may keep the response open after the answer is
+        // complete. A real finishReason must end the pump immediately and
+        // drop the response instead of waiting for EOF.
+        let body = concat!(
+            r#"{"results":[{"data":{"candidates":[{"content":{"parts":[{"text":"a"}]},"finishReason":"STOP"}]}}]}"#,
+            r#"{"results":[{"data":{"candidates":[{"content":{"parts":[{"text":"late"}]}}]}}]}"#
+        );
+        let (tx, mut rx) = mpsc::channel::<Ev>(8);
+        let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
+            Bytes::from_static(body.as_bytes()),
+        )]);
+        pump_concat(stream, tx, cookie::cookie_extract).await;
+        assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "a"));
+        assert!(matches!(rx.recv().await, Some(Ev::Finish(f)) if f == "STOP"));
+        assert!(
+            rx.recv().await.is_none(),
+            "events after a real finishReason must not be read"
+        );
     }
 
     #[test]

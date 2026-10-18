@@ -24,7 +24,15 @@ use crate::sapisid;
 const BATCHGRAPHQL_URL: &str = "https://cloudconsole-pa.clients6.google.com\
 /v3/entityServices/AiplatformEntityService/schemas/AIPLATFORM_GRAPHQL:batchGraphql\
 ?key=AIzaSyCI-zsRP85UVOi0DjtiCwWBwQ1djDy741g&prettyPrint=false";
-const QUERY_SIGNATURE: &str = "2/VMwZooA0XN10Wuu2r5N9Hw+S9X+WG4G8k423Pl7/oqw=";
+/// Rotated 2026-10-14: Google invalidated the previous value
+/// (`2/VMwZooA0XN10Wuu2r5N9Hw+S9X+WG4G8k423Pl7/oqw=`), which then answers
+/// `QUERY_SIGNATURE_NOT_FOUND`.
+/// The error is self-reporting (see `signature_expired`), so a future
+/// rotation surfaces as a precise, non-retryable diagnostic instead of a
+/// mysterious "model not found"/"cookie expired" failure.
+const QUERY_SIGNATURE: &str = "2/Hc4FpJfYmM+gO5TB0hcjYY0Iwj0rqLIVDZOhurBbu/I=";
+/// Upstream rejects stale signatures with this reason string.
+const SIGNATURE_GONE: &str = "QUERY_SIGNATURE_NOT_FOUND";
 const CLIENT_VERSION: &str = "boq_cloud-boq-clientweb-vertexaistudio_20260609.06_p0";
 const ORIGIN: &str = "https://console.cloud.google.com";
 
@@ -217,7 +225,7 @@ impl CookieClient {
             let text = crate::channels::read_error_body(resp.bytes_stream()).await;
             let preview: String = text.chars().take(4_096).collect();
             tracing::debug!(status, upstream_body = %preview, "batchGraphql non-2xx");
-            let mut e = errs::classify_error(Some(status), cookie_error_message(&text));
+            let mut e = cookie_http_error(status, &text);
             // AUTH self-heal hint (§7.4): mark the error when the jar rolled
             // while this request was in flight — the pipeline turns that
             // into exactly one retry with the fresh credentials.
@@ -317,26 +325,108 @@ pub fn cookie_extract(obj: &mut Value, out: &mut Vec<Ev>) {
 }
 
 fn error_from_value(err: &Value) -> UpstreamError {
+    // A stale persisted query is NOT an expired cookie: the upstream reason
+    // is buried in `extensions.status.details[].reason` and the outer
+    // message ("Requested entity was not found.") is indistinguishable from
+    // a bad model name. Surface it as a precise, terminal error so nobody
+    // goes re-copying cookies (spec §6.6, §14.1).
+    if signature_expired(err) {
+        return UpstreamError {
+            kind: ErrorKind::Invalid,
+            status: Some(400),
+            message: format!(
+                "cookie channel: the upstream rejected querySignature ({SIGNATURE_GONE}). \
+                 This is NOT an expired cookie — the persisted-query constant is stale. \
+                 Capture any batchGraphql StreamGenerateContent request in the browser and \
+                 update QUERY_SIGNATURE in src/channels/cookie.rs."
+            ),
+            jar_refreshed_since_send: false,
+        };
+    }
     let message = err
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("unknown batchGraphql error")
         .to_string();
-    let status = err.get("code").and_then(Value::as_u64).map(|c| c as u16);
+    // Error shape: HTTP-ish code on the object itself, gRPC enum nested in
+    // `extensions.status.code` (8 = RESOURCE_EXHAUSTED). Without the map a
+    // quota error becomes a generic terminal error instead of a retryable
+    // 429 (spec §14.1).
+    let direct = err
+        .get("code")
+        .and_then(Value::as_u64)
+        .or_else(|| err.pointer("/extensions/code").and_then(Value::as_u64))
+        .map(|c| c as u16)
+        .filter(|c| (400..600).contains(c));
+    let status = direct.or_else(|| {
+        err.pointer("/extensions/status/code")
+            .and_then(Value::as_u64)
+            .and_then(grpc_status_to_http)
+    });
     errs::classify_error(status, message)
 }
 
-fn cookie_error_message(body: &str) -> String {
-    match serde_json::from_str::<Value>(body) {
-        Ok(v) => error_from_value(&v).message,
-        Err(_) => {
-            let truncated: String = body.chars().take(300).collect();
-            if truncated.is_empty() {
-                "(empty error body)".to_string()
-            } else {
-                truncated
-            }
+/// batchGraphql reports gRPC enum codes, not HTTP statuses (spec §14.1).
+fn grpc_status_to_http(code: u64) -> Option<u16> {
+    Some(match code {
+        3 => 400,
+        4 => 504,
+        5 => 404,
+        7 => 403,
+        8 => 429,
+        13 => 500,
+        14 => 503,
+        16 => 401,
+        _ => return None,
+    })
+}
+
+/// True when the error object says the persisted query is gone. The reason
+/// lives in `extensions.status.details[]`; also accept a bare `reason` and
+/// the fully-qualified name inside the message.
+fn signature_expired(err: &Value) -> bool {
+    let details = err
+        .pointer("/extensions/status/details")
+        .and_then(Value::as_array);
+    if details.is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item.get("reason").and_then(Value::as_str) == Some(SIGNATURE_GONE))
+    }) {
+        return true;
+    }
+    if err.pointer("/extensions/reason").and_then(Value::as_str) == Some(SIGNATURE_GONE) {
+        return true;
+    }
+    err.get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.contains(SIGNATURE_GONE))
+}
+
+/// Non-2xx body -> error. Parse the structured error FIRST: the signature
+/// diagnosis must survive here too (upstream may answer 400 to a stale
+/// persisted query), and a nested gRPC code beats the outer HTTP status.
+/// Unstructured or non-error bodies fall back to status+message (§14).
+fn cookie_http_error(status: u16, body: &str) -> UpstreamError {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let err_obj = parsed.as_ref().and_then(|v| {
+        v.get("error").filter(|e| e.is_object()).or_else(|| {
+            (v.get("message").is_some() || v.get("code").is_some() || v.get("extensions").is_some())
+                .then_some(v)
+        })
+    });
+    if let Some(obj) = err_obj {
+        let mut e = error_from_value(obj);
+        if e.status.is_none() {
+            e.status = Some(status);
         }
+        return e;
+    }
+    let truncated: String = body.chars().take(300).collect();
+    if truncated.is_empty() {
+        errs::classify_error(Some(status), "(empty error body)")
+    } else {
+        errs::classify_error(Some(status), truncated)
     }
 }
 
@@ -475,6 +565,90 @@ mod tests {
         let mut out = Vec::new();
         cookie_extract(&mut obj, &mut out);
         assert!(matches!(&out[0], Ev::Error(e) if e.kind == ErrorKind::Auth));
+    }
+
+    #[test]
+    fn stale_signature_is_terminal_and_actionable() {
+        // Real shape (2026-10-14 capture): the reason hides in
+        // extensions.status.details and the outer message is identical to a
+        // missing-model error. It must NOT be reported as an expired cookie.
+        let mut obj = json!({
+            "error": {
+                "message": "Requested entity was not found.",
+                "extensions": {
+                    "status": {
+                        "code": 3,
+                        "details": [{ "reason": "QUERY_SIGNATURE_NOT_FOUND" }]
+                    }
+                }
+            }
+        });
+        let mut out = Vec::new();
+        cookie_extract(&mut obj, &mut out);
+        match &out[0] {
+            Ev::Error(e) => {
+                assert_eq!(e.kind, ErrorKind::Invalid);
+                assert!(!e.retryable());
+                assert_eq!(e.status, Some(400));
+                assert!(e.message.contains(SIGNATURE_GONE));
+                assert!(e.message.contains("NOT an expired cookie"));
+            }
+            other => panic!("expected error event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grpc_status_codes_map_to_http() {
+        // 8 = RESOURCE_EXHAUSTED must become a retryable 429, not a generic
+        // terminal error.
+        let e = error_from_value(&json!({
+            "message": "quota exhausted",
+            "extensions": { "status": { "code": 8 } }
+        }));
+        assert_eq!(e.status, Some(429));
+        assert_eq!(e.kind, ErrorKind::RateLimit);
+        assert!(e.retryable());
+        // 16 = UNAUTHENTICATED -> 401 (terminal).
+        let e = error_from_value(&json!({
+            "message": "unauthenticated",
+            "extensions": { "status": { "code": 16 } }
+        }));
+        assert_eq!(e.status, Some(401));
+        assert_eq!(e.kind, ErrorKind::Auth);
+        assert_eq!(grpc_status_to_http(3), Some(400));
+        assert_eq!(grpc_status_to_http(99), None);
+    }
+
+    #[test]
+    fn similar_not_found_without_the_reason_is_not_a_signature_error() {
+        // Negative pin: the outer message alone ("Requested entity was not
+        // found.") is shared with genuine missing-model errors. Without the
+        // QUERY_SIGNATURE_NOT_FOUND reason it must stay a NotFound.
+        let e = error_from_value(&json!({
+            "message": "Requested entity was not found.",
+            "extensions": { "status": { "code": 5 } }
+        }));
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        assert_eq!(e.status, Some(404));
+        assert!(!e.message.contains("querySignature"));
+    }
+
+    #[test]
+    fn non_2xx_body_keeps_the_structured_diagnosis() {
+        // Signature diagnosis and gRPC codes must win over the outer HTTP
+        // status: a stale query answered with 401 must not be reported as an
+        // expired cookie.
+        let body = r#"{"error":{"message":"Requested entity was not found.",
+            "extensions":{"status":{"code":3,"details":[{"reason":"QUERY_SIGNATURE_NOT_FOUND"}]}}}}"#;
+        let e = cookie_http_error(401, body);
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert_eq!(e.status, Some(400));
+        assert!(e.message.contains(SIGNATURE_GONE));
+        // Plain-text bodies still classify by HTTP status.
+        let e = cookie_http_error(503, "backend unavailable");
+        assert_eq!(e.kind, ErrorKind::Server);
+        assert_eq!(e.status, Some(503));
+        assert!(e.retryable());
     }
 
     #[test]

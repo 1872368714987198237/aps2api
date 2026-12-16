@@ -532,7 +532,6 @@ fn extract_content(args_json: &str) -> Option<String> {
     }
 }
 
-
 /// Byte offset just past the opening quote of the `"<key>"` string value.
 /// A non-string value yields None (the whole-argument repair handles it at
 /// flush time). Values that merely contain the key as text are skipped.

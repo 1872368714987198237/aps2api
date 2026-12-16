@@ -90,10 +90,7 @@ fn sign_model_turns(contents: &mut [Value]) {
             .iter()
             .position(|p| p.get("functionCall").is_some())
             .unwrap_or(0);
-        if let Some(obj) = parts
-            .get_mut(target)
-            .and_then(Value::as_object_mut)
-        {
+        if let Some(obj) = parts.get_mut(target).and_then(Value::as_object_mut) {
             if !obj.contains_key("thoughtSignature") {
                 obj.insert("thoughtSignature".into(), json!(SKIP_SIGNATURE));
             }
@@ -427,7 +424,10 @@ mod tests {
         let g = &p["generationConfig"];
         assert_eq!(g["seed"], 42);
         assert_eq!(g["responseMimeType"], "application/json");
-        assert_eq!(g["responseSchema"]["properties"]["user_name"]["type"], "string");
+        assert_eq!(
+            g["responseSchema"]["properties"]["user_name"]["type"],
+            "string"
+        );
     }
 
     #[test]

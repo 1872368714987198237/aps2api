@@ -361,10 +361,7 @@ pub fn extract_gemini(chunk: &mut Value, out: &mut Vec<Ev>) {
                             continue;
                         }
                     }
-                    if let Some(fc) = part
-                        .get_mut("functionCall")
-                        .and_then(Value::as_object_mut)
-                    {
+                    if let Some(fc) = part.get_mut("functionCall").and_then(Value::as_object_mut) {
                         extract_function_call(fc, out);
                     }
                 }
@@ -434,7 +431,9 @@ mod tests {
     }
 
     fn text_frame(text: &str) -> String {
-        chunk(&json!({ "candidates": [{ "content": { "parts": [{ "text": text }] } }] }).to_string())
+        chunk(
+            &json!({ "candidates": [{ "content": { "parts": [{ "text": text }] } }] }).to_string(),
+        )
     }
 
     #[tokio::test]
@@ -464,9 +463,10 @@ mod tests {
     #[tokio::test]
     async fn sse_lines_parse_in_place() {
         let (tx, mut rx) = mpsc::channel::<Ev>(8);
-        let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
-            Bytes::from(format!(": comment\n\n{}\n\ndata: [DONE]\n\n", text_frame("hi"))),
-        )]);
+        let stream =
+            futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(Bytes::from(
+                format!(": comment\n\n{}\n\ndata: [DONE]\n\n", text_frame("hi")),
+            ))]);
         pump_sse_with_limit(stream, tx, 1024).await;
         assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "hi"));
         assert!(rx.recv().await.is_none(), "comment/[DONE] produce nothing");
@@ -504,7 +504,8 @@ mod tests {
     async fn single_json_pump_parses_and_respects_the_cap() {
         // Split across chunks: streaming accumulation must reassemble and
         // parse the complete single-JSON body.
-        let body = r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#;
+        let body =
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#;
         let bytes = body.as_bytes();
         let (tx, mut rx) = mpsc::channel::<Ev>(8);
         let stream = futures_util::stream::iter(vec![
@@ -640,11 +641,19 @@ mod tests {
         assert!(matches!(&out[0], Ev::Thought(t) if t == "thinking"));
         assert!(matches!(&out[1], Ev::Text(t) if t == "answer"));
         // Opening part: the name alone (empty args), then its pieces.
-        assert!(matches!(&out[2], Ev::ToolCallDelta { name, delta } if name == "emit_a1b2" && delta.is_empty()));
-        assert!(matches!(&out[3], Ev::ToolCallPiece { path, value } if path == "$.content" && value == "Once upon"));
-        assert!(matches!(&out[4], Ev::ToolCallPiece { path, value } if path == "$.content" && value == " a time"));
+        assert!(
+            matches!(&out[2], Ev::ToolCallDelta { name, delta } if name == "emit_a1b2" && delta.is_empty())
+        );
+        assert!(
+            matches!(&out[3], Ev::ToolCallPiece { path, value } if path == "$.content" && value == "Once upon")
+        );
+        assert!(
+            matches!(&out[4], Ev::ToolCallPiece { path, value } if path == "$.content" && value == " a time")
+        );
         // Continuation parts carry no name: empty, never fabricated.
-        assert!(matches!(&out[5], Ev::ToolCallDelta { name, delta } if name.is_empty() && delta == r#"{"content":"Once upon a time"}"#));
+        assert!(
+            matches!(&out[5], Ev::ToolCallDelta { name, delta } if name.is_empty() && delta == r#"{"content":"Once upon a time"}"#)
+        );
         assert!(matches!(&out[6], Ev::Finish(f) if f == "STOP"));
         assert!(matches!(&out[7], Ev::Usage(u) if u["thoughtsTokenCount"] == 2));
     }
@@ -661,14 +670,17 @@ mod tests {
         let mut out = Vec::new();
         extract_gemini(&mut frame, &mut out);
         assert_eq!(out.len(), 3);
-        assert!(matches!(&out[0], Ev::ToolCallDelta { name, delta } if name == "emit_a1b2" && delta.is_empty()));
+        assert!(
+            matches!(&out[0], Ev::ToolCallDelta { name, delta } if name == "emit_a1b2" && delta.is_empty())
+        );
         assert!(matches!(&out[1], Ev::Thought(t) if t == "yes"));
         assert!(matches!(&out[2], Ev::Text(t) if t == "no"));
     }
 
     #[test]
     fn blocked_prompt_and_absent_fields() {
-        let mut frame = json!({ "promptFeedback": { "blockReason": "SAFETY", "blockReasonMessage": "nsfw" } });
+        let mut frame =
+            json!({ "promptFeedback": { "blockReason": "SAFETY", "blockReasonMessage": "nsfw" } });
         let mut out = Vec::new();
         extract_gemini(&mut frame, &mut out);
         assert!(matches!(&out[0], Ev::Blocked(b) if b == "SAFETY: nsfw"));

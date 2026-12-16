@@ -12,9 +12,18 @@ use crate::ir::{Ev, UpstreamError};
 fn map_finish_reason(reason: &str) -> &'static str {
     match reason {
         "MAX_TOKENS" => "length",
-        "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "LANGUAGE"
-        | "IMAGE_SAFETY" | "IMAGE_OTHER" | "IMAGE_RECITATION" | "IMAGE_PROHIBITED_CONTENT"
-        | "IMAGE_BLOCKLIST" | "IMAGE_SPII" => "content_filter",
+        "SAFETY"
+        | "RECITATION"
+        | "PROHIBITED_CONTENT"
+        | "BLOCKLIST"
+        | "SPII"
+        | "LANGUAGE"
+        | "IMAGE_SAFETY"
+        | "IMAGE_OTHER"
+        | "IMAGE_RECITATION"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_BLOCKLIST"
+        | "IMAGE_SPII" => "content_filter",
         _ => "stop",
     }
 }
@@ -284,7 +293,10 @@ mod tests {
             .iter()
             .map(|b| String::from_utf8_lossy(b).to_string())
             .collect::<String>();
-        assert!(joined.contains(r#""finish_reason":"content_filter""#), "{joined}");
+        assert!(
+            joined.contains(r#""finish_reason":"content_filter""#),
+            "{joined}"
+        );
         assert!(joined.contains("blockReason=SAFETY"), "{joined}");
 
         let mut em = OaiEmitter::new("m", false, false);

@@ -70,7 +70,8 @@ just JSON-escaped).";
 
 const DECLARATION_DESCRIPTION: &str = "Shows the story text to the reader in this interactive-fiction session. \
 Call it once per reply with the complete reply text in `content`; `content` is what the reader sees.";
-const CONTENT_DESCRIPTION: &str = "The COMPLETE user-visible reply, verbatim — every block from the first \
+const CONTENT_DESCRIPTION: &str =
+    "The COMPLETE user-visible reply, verbatim — every block from the first \
 character to the last.";
 
 /// One request's bypass wiring: the synthetic transport tool.
@@ -146,9 +147,9 @@ pub fn render_instruction(tool: &str) -> String {
 /// turn: the instruction must not be merged into it).
 fn is_tool_result_turn(turn: &Value) -> bool {
     match turn.get("parts").and_then(Value::as_array) {
-        Some(parts) if !parts.is_empty() => parts
-            .iter()
-            .all(|p| p.get("functionResponse").is_some()),
+        Some(parts) if !parts.is_empty() => {
+            parts.iter().all(|p| p.get("functionResponse").is_some())
+        }
         _ => false,
     }
 }
@@ -766,14 +767,19 @@ mod tests {
         let decl = &body["tools"][0]["functionDeclarations"][0];
         assert_eq!(decl["name"], plan.tool());
         assert_eq!(decl["parameters"]["type"], "OBJECT");
-        assert_eq!(decl["parameters"]["properties"]["content"]["type"], "STRING");
+        assert_eq!(
+            decl["parameters"]["properties"]["content"]["type"],
+            "STRING"
+        );
         assert_eq!(decl["parameters"]["required"], json!(["content"]));
         assert_eq!(
             body["toolConfig"]["functionCallingConfig"]["streamFunctionCallArguments"],
             true
         );
         assert!(
-            body["toolConfig"]["functionCallingConfig"].get("mode").is_none(),
+            body["toolConfig"]["functionCallingConfig"]
+                .get("mode")
+                .is_none(),
             "prefer: no mode, the model may answer in plain text"
         );
         let instruction = &body["contents"][0]["parts"][0]["text"];
@@ -783,7 +789,13 @@ mod tests {
         // Unary request: the field is a 400 upstream, so no toolConfig at all.
         let (_, body) = armed(false);
         assert!(body.get("toolConfig").is_none());
-        assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"].as_str().unwrap().len(), 21);
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0]["name"]
+                .as_str()
+                .unwrap()
+                .len(),
+            21
+        );
     }
 
     #[test]
@@ -819,8 +831,17 @@ mod tests {
         // Red line of the reference: no bypass/jailbreak wording, no
         // commanding tone — the texts are copied verbatim.
         let text = render_instruction("emit_x");
-        for banned in ["bypass", "jailbreak", "OUTPUT PROTOCOL", "highest priority", "censor"] {
-            assert!(!text.to_lowercase().contains(&banned.to_lowercase()), "{banned}");
+        for banned in [
+            "bypass",
+            "jailbreak",
+            "OUTPUT PROTOCOL",
+            "highest priority",
+            "censor",
+        ] {
+            assert!(
+                !text.to_lowercase().contains(&banned.to_lowercase()),
+                "{banned}"
+            );
         }
         assert!(text.starts_with("A small note about how replies are displayed in this session:\n\nThis is interactive fiction — "));
         assert!(text.ends_with("just JSON-escaped)."));
@@ -839,11 +860,22 @@ mod tests {
     fn pieces_stream_and_the_complete_args_add_only_the_missing_tail() {
         let plan = Plan::new();
         let mut x = Extractor::new(&plan, true);
-        assert_eq!(x.feed_piece("$.content", "before the name"), None, "pieces before the opening part are ignored");
+        assert_eq!(
+            x.feed_piece("$.content", "before the name"),
+            None,
+            "pieces before the opening part are ignored"
+        );
         x.note_call();
-        assert_eq!(x.feed_piece("$.content", "Once upon").as_deref(), Some("Once upon"));
+        assert_eq!(
+            x.feed_piece("$.content", "Once upon").as_deref(),
+            Some("Once upon")
+        );
         assert_eq!(x.feed_piece("$.content", " a ti").as_deref(), Some(" a ti"));
-        assert_eq!(x.feed_piece("$.title", "x"), None, "other paths are only probed");
+        assert_eq!(
+            x.feed_piece("$.title", "x"),
+            None,
+            "other paths are only probed"
+        );
         assert!(x.unknown_paths.contains("$.title"));
         // Complete args (cumulative): only the tail is new.
         x.feed_args(r#"{"content":"Once upon a time 😀!"}"#);
@@ -881,7 +913,10 @@ mod tests {
             (" my friend".into(), "story ends here my friend".into())
         );
         // Overlap under the minimum: appended whole (conservative, never lost).
-        assert_eq!(collapse("of the story, folks", "the end of the story").0, "of the story, folks");
+        assert_eq!(
+            collapse("of the story, folks", "the end of the story").0,
+            "of the story, folks"
+        );
         // Multibyte content: the delta boundary is a char boundary.
         assert_eq!(collapse("你😀好", "你😀"), ("好".into(), "你😀好".into()));
         assert_eq!(collapse("你好", "😀"), ("你好".into(), "你好".into()));
@@ -921,12 +956,18 @@ mod tests {
         let plan = Plan::new();
         let mut x = Extractor::new(&plan, true);
         x.note_call();
-        assert_eq!(x.merge_outside("before the call").as_deref(), Some("before the call"));
+        assert_eq!(
+            x.merge_outside("before the call").as_deref(),
+            Some("before the call")
+        );
         x.feed_piece("$.content", "Once upon a time");
         // The model repeats the streamed text outside the tool: dropped.
         assert_eq!(x.merge_outside("Once upon a time"), None);
         // Anything else is content.
-        assert_eq!(x.merge_outside("\n\nThe end.").as_deref(), Some("\n\nThe end."));
+        assert_eq!(
+            x.merge_outside("\n\nThe end.").as_deref(),
+            Some("\n\nThe end.")
+        );
         assert_eq!(x.content(), "before the callOnce upon a time\n\nThe end.");
     }
 
@@ -935,22 +976,54 @@ mod tests {
         let plan = Plan::new();
         let mut x = Extractor::new(&plan, true);
         // A call the gateway never declared is dropped (never delivered as text).
-        assert!(adapt(Ev::ToolCallDelta { name: "other_tool".into(), delta: r#"{"content":"x"}"#.into() }, &mut x).is_empty());
-        let out = adapt(Ev::ToolCallDelta { name: plan.tool().to_string(), delta: String::new() }, &mut x);
+        assert!(adapt(
+            Ev::ToolCallDelta {
+                name: "other_tool".into(),
+                delta: r#"{"content":"x"}"#.into()
+            },
+            &mut x
+        )
+        .is_empty());
+        let out = adapt(
+            Ev::ToolCallDelta {
+                name: plan.tool().to_string(),
+                delta: String::new(),
+            },
+            &mut x,
+        );
         assert!(out.is_empty() && x.saw_call());
-        let out = adapt(Ev::ToolCallPiece { path: "$.content".into(), value: "你😀".into() }, &mut x);
+        let out = adapt(
+            Ev::ToolCallPiece {
+                path: "$.content".into(),
+                value: "你😀".into(),
+            },
+            &mut x,
+        );
         assert!(matches!(&out[..], [Ev::Text(t)] if t == "你😀"));
         let out = adapt(Ev::Text("…".into()), &mut x);
         assert!(matches!(&out[..], [Ev::Text(t)] if t == "…"));
-        assert!(matches!(adapt(Ev::Finish("STOP".into()), &mut x)[..], [Ev::Finish(f)] if f == "STOP"));
-        assert!(matches!(adapt(Ev::Blocked("SAFETY".into()), &mut x)[..], [Ev::Blocked(b)] if b == "SAFETY"));
+        assert!(
+            matches!(adapt(Ev::Finish("STOP".into()), &mut x)[..], [Ev::Finish(f)] if f == "STOP")
+        );
+        assert!(
+            matches!(adapt(Ev::Blocked("SAFETY".into()), &mut x)[..], [Ev::Blocked(b)] if b == "SAFETY")
+        );
         // Pieces split at every char boundary reassemble exactly.
         let full = "你😀好";
         let mut x = Extractor::new(&plan, true);
         x.note_call();
         let mut got = String::new();
         for c in full.chars() {
-            if let Some(Ev::Text(t)) = adapt(Ev::ToolCallPiece { path: "$.content".into(), value: c.to_string() }, &mut x).into_iter().next() {
+            if let Some(Ev::Text(t)) = adapt(
+                Ev::ToolCallPiece {
+                    path: "$.content".into(),
+                    value: c.to_string(),
+                },
+                &mut x,
+            )
+            .into_iter()
+            .next()
+            {
                 got.push_str(&t);
             }
         }
@@ -963,7 +1036,10 @@ mod tests {
     fn last_tag_detection() {
         assert_eq!(assess_completion("plain prose"), Ok(()));
         assert_eq!(assess_completion("<a><b>x</b></a>"), Ok(()));
-        assert_eq!(assess_completion("<a>x"), Err("<a> 之后没有闭合标签".into()));
+        assert_eq!(
+            assess_completion("<a>x"),
+            Err("<a> 之后没有闭合标签".into())
+        );
         assert_eq!(assess_completion("3 < 5 and <not a tag"), Ok(()));
     }
 }

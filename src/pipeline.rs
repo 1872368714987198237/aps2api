@@ -775,16 +775,14 @@ mod tests {
             delta: "{}".into(),
         };
         assert!(route_event(ev, None).is_empty());
-        assert!(
-            route_event(
-                Ev::ToolCallPiece {
-                    path: "$.content".into(),
-                    value: "hi".into()
-                },
-                None
-            )
-            .is_empty()
-        );
+        assert!(route_event(
+            Ev::ToolCallPiece {
+                path: "$.content".into(),
+                value: "hi".into()
+            },
+            None
+        )
+        .is_empty());
         assert_eq!(route_event(Ev::Finish("STOP".into()), None).len(), 1);
         // With the bypass armed, the transport tool's arguments become text
         // at the end of the stream (whole-block delivery).
@@ -885,7 +883,10 @@ mod tests {
         assert!(arm_bypass(false, &mut body, "m", true).is_none());
         assert!(body.get("tools").is_none());
         let x = arm_bypass(true, &mut body, "m", true).unwrap();
-        assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], x.tool());
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0]["name"],
+            x.tool()
+        );
         assert_eq!(
             body["toolConfig"]["functionCallingConfig"]["streamFunctionCallArguments"],
             true

@@ -265,7 +265,10 @@ mod tests {
         let mut em = GeminiEmitter::new("m", true);
         let out = em.on_event(&Ev::Blocked("SAFETY".into()));
         let s = String::from_utf8_lossy(&out[0]).to_string();
-        assert!(s.contains(r#""promptFeedback":{"blockReason":"SAFETY"}"#), "{s}");
+        assert!(
+            s.contains(r#""promptFeedback":{"blockReason":"SAFETY"}"#),
+            "{s}"
+        );
         let end = em.on_stream_end();
         let s = String::from_utf8_lossy(&end[0]).to_string();
         assert!(s.contains("blockReason=SAFETY"), "{s}");

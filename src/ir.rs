@@ -113,7 +113,10 @@ pub enum Ev {
     /// streams the argument string in decoded fragments): `path` is the
     /// `jsonPath` (`$.content` for the transport tool's reply), `value` the
     /// `stringValue` fragment.
-    ToolCallPiece { path: String, value: String },
+    ToolCallPiece {
+        path: String,
+        value: String,
+    },
     /// Raw upstream finishReason (STOP / MAX_TOKENS / SAFETY / ...): the
     /// Gemini port passes it through, the OAI port maps it.
     Finish(String),

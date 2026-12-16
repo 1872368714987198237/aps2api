@@ -14,8 +14,8 @@ port: 8080                          # listen port (must be > 1024 on Android/Ter
 express:
   api_key: ""                       # Vertex express-mode API key (the AQ.* kind)
   project_id: ""                    # GCP project ID the key belongs to (billing enabled)
-  location: "global"                # keep "global": the OpenAI-compatible endpoint is location-pinned and
-                                    # most Gemini models are only served from global
+  location: "global"                # keep "global": most Gemini models are only served from there and the
+                                    # priority routing headers apply to it
 
 # ============ Thinking level ============
 # Forced thinking level: minimal | low | medium | high | xhigh, empty = the model family's default.

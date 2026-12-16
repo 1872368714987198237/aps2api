@@ -275,18 +275,18 @@ async fn wait_next_with_step(
 /// Arm the tool-call bypass on a rewritten request body: the transport tool
 /// and its control instruction go into the body, and the extractor that turns
 /// the tool's argument stream back into text comes back for the event loop.
-fn arm_bypass(bypass: bool, body: &mut Value, model: &str) -> Option<Extractor> {
+fn arm_bypass(bypass: bool, body: &mut Value, model: &str, stream: bool) -> Option<Extractor> {
     if !bypass {
         return None;
     }
     let plan = Plan::new();
-    plan.apply(body);
-    tracing::info!(model = %model, tool = %plan.tool(), "tool-call bypass armed");
-    Some(Extractor::new(&plan))
+    plan.apply(body, stream);
+    tracing::info!(model = %model, tool = %plan.tool(), stream, "tool-call bypass armed");
+    Some(Extractor::new(&plan, stream))
 }
 
 /// Route one upstream event: through the bypass extractor when armed, else
-/// verbatim (an unexpected function call is dropped — no tool was declared).
+/// verbatim (a function call is dropped — no tool was declared).
 fn route_event(ev: Ev, bx: Option<&mut Extractor>) -> Vec<Ev> {
     match bx {
         Some(x) => bypass::adapt(ev, x),
@@ -295,17 +295,17 @@ fn route_event(ev: Ev, bx: Option<&mut Extractor>) -> Vec<Ev> {
                 tracing::warn!(tool = %name, "dropping a function call: no tools were declared");
                 Vec::new()
             }
+            Ev::ToolCallPiece { .. } => Vec::new(),
             other => vec![other],
         },
     }
 }
 
-/// End of stream on the bypass path: hand out the held-back tail and log the
-/// two warnings (no tool call at all / possibly incomplete reply).
+/// End of stream on the bypass path: fold the complete args into what
+/// streamed (only the missing tail is handed out) and log the probe /
+/// completion lines.
 fn finish_bypass(x: &mut Extractor) -> String {
-    let rest = x.flush();
-    bypass::report(x);
-    rest
+    x.finish()
 }
 
 /// Streaming execution: spawns the retry pump, returns the receiver the axum
@@ -323,7 +323,7 @@ pub async fn run_stream(
     let client_owned = ctx.client().cloned();
     let model = ir.model.clone();
     let bypass = ir.bypass;
-    let mut bx = arm_bypass(bypass, &mut body, &model);
+    let mut bx = arm_bypass(bypass, &mut body, &model, ir.stream);
     let budget = if bypass {
         retry::LONG_RESPONSE_BUDGET
     } else {
@@ -775,10 +775,21 @@ mod tests {
             delta: "{}".into(),
         };
         assert!(route_event(ev, None).is_empty());
-        assert_eq!(route_event(Ev::Finish("STOP"), None).len(), 1);
-        // With the bypass armed, the transport tool's arguments become text.
+        assert!(
+            route_event(
+                Ev::ToolCallPiece {
+                    path: "$.content".into(),
+                    value: "hi".into()
+                },
+                None
+            )
+            .is_empty()
+        );
+        assert_eq!(route_event(Ev::Finish("STOP".into()), None).len(), 1);
+        // With the bypass armed, the transport tool's arguments become text
+        // at the end of the stream (whole-block delivery).
         let plan = Plan::new();
-        let mut x = Extractor::new(&plan);
+        let mut x = Extractor::new(&plan, true);
         let out = route_event(
             Ev::ToolCallDelta {
                 name: plan.tool().to_string(),
@@ -786,7 +797,11 @@ mod tests {
             },
             Some(&mut x),
         );
-        assert!(matches!(&out[..], [Ev::Text(t)] if t == "hi"));
+        assert!(
+            out.is_empty(),
+            "complete args are folded in at finish, never emitted twice"
+        );
+        assert_eq!(finish_bypass(&mut x), "hi");
     }
 
     /// An upstream that never produces an event.
@@ -847,7 +862,7 @@ mod tests {
         let (upstream_tx, rx) = mpsc::channel::<Ev>(4);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            let _ = upstream_tx.send(Ev::Finish("STOP")).await;
+            let _ = upstream_tx.send(Ev::Finish("STOP".into())).await;
         });
         let mut stream = EvStream::new(rx, tokio::spawn(std::future::pending::<()>()));
         let (tx, _rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(16);
@@ -859,16 +874,25 @@ mod tests {
             Duration::from_millis(5),
         )
         .await;
-        assert!(matches!(outcome, Ok(Some(Ev::Finish("STOP")))));
+        assert!(matches!(outcome, Ok(Some(Ev::Finish(f))) if f == "STOP"));
     }
 
     #[test]
     fn arm_bypass_only_when_requested() {
-        let mut body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
-        assert!(arm_bypass(false, &mut body, "m").is_none());
+        let mut body = serde_json::json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+        });
+        assert!(arm_bypass(false, &mut body, "m", true).is_none());
         assert!(body.get("tools").is_none());
-        let x = arm_bypass(true, &mut body, "m").unwrap();
-        assert!(body["tools"][0]["function"]["name"].is_string());
-        assert_eq!(body["tools"][0]["function"]["name"], x.tool());
+        let x = arm_bypass(true, &mut body, "m", true).unwrap();
+        assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], x.tool());
+        assert_eq!(
+            body["toolConfig"]["functionCallingConfig"]["streamFunctionCallArguments"],
+            true
+        );
+        assert!(body["contents"][0]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(x.tool()));
     }
 }

@@ -152,7 +152,7 @@ where
                 while let Some(rel) = buf[consumed..].iter().position(|&b| b == b'\n') {
                     let pos = consumed + rel;
                     let line = String::from_utf8_lossy(&buf[consumed..pos]);
-                    handle_line(&line, &tx, extract_oai).await;
+                    handle_line(&line, &tx, extract_gemini).await;
                     consumed = pos + 1;
                 }
                 if consumed > 0 {
@@ -183,7 +183,7 @@ where
                 // End of file: whatever is left is the final line.
                 if !buf.is_empty() {
                     let line = String::from_utf8_lossy(&buf);
-                    handle_line(&line, &tx, extract_oai).await;
+                    handle_line(&line, &tx, extract_gemini).await;
                 }
                 break;
             }
@@ -245,7 +245,7 @@ pub(crate) async fn pump_single_with_limit<S, E>(
     match serde_json::from_slice::<Value>(&buf) {
         Ok(mut chunk) => {
             let mut events = Vec::new();
-            extract_oai(&mut chunk, &mut events);
+            extract_gemini(&mut chunk, &mut events);
             for ev in events {
                 if tx.send(ev).await.is_err() {
                     return;
@@ -297,103 +297,130 @@ where
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// OpenAI finish_reason → normalized reason.
-fn map_finish_reason(reason: &str) -> &'static str {
-    match reason {
-        "length" => "MAX_TOKENS",
-        "content_filter" => "SAFETY",
-        // stop, tool_calls, function_call: all mean a normal stop.
-        _ => "STOP",
+/// `part.thought` may arrive as bool or as the STRING "true"/"false" (a
+/// string "false" is falsy — compare by content).
+fn thought_flag(part: &Value) -> bool {
+    match part.get("thought") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => matches!(s.as_str(), "true" | "True"),
+        _ => false,
     }
 }
 
-/// OpenAI usage → the Gemini usageMetadata shape both emitters already speak.
-/// `completion_tokens` counts candidates AND reasoning tokens; the reasoning
-/// share is reported separately (`completion_tokens_details.reasoning_tokens`),
-/// so candidates = completion − reasoning.
-fn usage_to_gemini(usage: &Map<String, Value>) -> Value {
-    let count = |k: &str| usage.get(k).and_then(Value::as_i64).unwrap_or(0);
-    let reasoning = usage
-        .get("completion_tokens_details")
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(0);
-    let completion = count("completion_tokens");
-    let mut out = Map::new();
-    out.insert(
-        "promptTokenCount".into(),
-        Value::from(count("prompt_tokens")),
-    );
-    out.insert(
-        "candidatesTokenCount".into(),
-        Value::from((completion - reasoning).max(0)),
-    );
-    if reasoning > 0 {
-        out.insert("thoughtsTokenCount".into(), Value::from(reasoning));
-    }
-    out.insert("totalTokenCount".into(), Value::from(count("total_tokens")));
-    Value::Object(out)
+fn ends_with_unspecified(s: &str) -> bool {
+    s.ends_with("_UNSPECIFIED")
 }
 
-/// One chat.completions chunk → events. Handles both shapes: a streaming
-/// chunk (`choices[].delta`) and the non-streaming body (`choices[].message`).
-/// Usage arrives on the final streaming chunk (empty `choices`, only with
-/// `stream_options.include_usage`) or on the non-streaming body.
-pub fn extract_oai(chunk: &mut Value, out: &mut Vec<Ev>) {
-    if let Some(Value::Object(usage)) = chunk.get_mut("usage").map(Value::take) {
-        if !usage.is_empty() {
-            out.push(Ev::Usage(usage_to_gemini(&usage)));
-        }
-    }
-    let Some(choices) = chunk.get_mut("choices").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for choice in choices {
-        if let Some(Value::String(finish)) = choice.get_mut("finish_reason").map(Value::take) {
-            if !finish.is_empty() {
-                out.push(Ev::Finish(map_finish_reason(&finish)));
-            }
-        }
-        let is_delta = choice.get("delta").is_some();
-        let Some(msg) = (if is_delta {
-            choice.get_mut("delta")
-        } else {
-            choice.get_mut("message")
-        }) else {
-            continue;
+/// One GenerateContentResponse — a streaming frame or the whole non-streaming
+/// body — → zero or more events (spec §13.2). `*_UNSPECIFIED` proto defaults
+/// are filtered; every field may be absent on a frame.
+///
+/// Takes `&mut Value` and MOVES the fields it consumes (remove, not clone):
+/// this runs once per streamed event, on the hottest path in the process.
+pub fn extract_gemini(chunk: &mut Value, out: &mut Vec<Ev>) {
+    // promptFeedback.blockReason (+ optional blockReasonMessage): the prompt
+    // itself was refused; nothing else follows.
+    if let Some(pf) = chunk
+        .get_mut("promptFeedback")
+        .and_then(Value::as_object_mut)
+    {
+        let reason = match pf.remove("blockReason") {
+            Some(Value::String(r)) => Some(r),
+            _ => None,
         };
-        // Reasoning: `reasoning_content` is the de-facto field name,
-        // `reasoning` the occasional variant.
-        for key in ["reasoning_content", "reasoning"] {
-            if let Some(Value::String(s)) = msg.get_mut(key).map(Value::take) {
-                if !s.is_empty() {
-                    out.push(Ev::Thought(s));
+        if let Some(reason) = reason {
+            if !reason.is_empty() && !ends_with_unspecified(&reason) {
+                let mut msg = reason;
+                if let Some(Value::String(extra)) = pf.remove("blockReasonMessage") {
+                    if !extra.is_empty() {
+                        msg = format!("{msg}: {extra}");
+                    }
+                }
+                out.push(Ev::Blocked(msg));
+            }
+        }
+    }
+
+    if let Some(candidates) = chunk.get_mut("candidates").and_then(Value::as_array_mut) {
+        for cand in candidates {
+            if let Some(parts) = cand
+                .get_mut("content")
+                .and_then(|c| c.get_mut("parts"))
+                .and_then(Value::as_array_mut)
+            {
+                for part in parts.iter_mut() {
+                    // Text runs first so empty shell fields can never swallow
+                    // real content.
+                    if let Some(Value::String(text)) = part.get_mut("text").map(Value::take) {
+                        if !text.is_empty() {
+                            out.push(if thought_flag(part) {
+                                Ev::Thought(text)
+                            } else {
+                                Ev::Text(text)
+                            });
+                            continue;
+                        }
+                    }
+                    if let Some(fc) = part
+                        .get_mut("functionCall")
+                        .and_then(Value::as_object_mut)
+                    {
+                        extract_function_call(fc, out);
+                    }
+                }
+            }
+            if let Some(Value::String(finish)) = cand.get_mut("finishReason").map(Value::take) {
+                if !finish.is_empty() && !ends_with_unspecified(&finish) {
+                    out.push(Ev::Finish(finish));
                 }
             }
         }
-        if let Some(Value::String(content)) = msg.get_mut("content").map(Value::take) {
-            if !content.is_empty() {
-                out.push(Ev::Text(content));
+    }
+
+    if let Some(Value::Object(map)) = chunk.get_mut("usageMetadata").map(Value::take) {
+        if !map.is_empty() {
+            out.push(Ev::Usage(Value::Object(map)));
+        }
+    }
+}
+
+/// One `functionCall` → its `partialArgs` pieces (decoded argument-string
+/// fragments, in order) and its complete `args` (JSON text). With
+/// `streamFunctionCallArguments` on, the opening part carries the name and
+/// the following ones only `partialArgs`; the complete `args` arrive in the
+/// same or a later frame.
+fn extract_function_call(fc: &mut Map<String, Value>, out: &mut Vec<Ev>) {
+    // The name first: the opening part may carry name, pieces AND args in
+    // one frame, and the bypass extractor needs the name before the pieces.
+    if let Some(Value::String(n)) = fc.remove("name") {
+        if !n.is_empty() {
+            out.push(Ev::ToolCallDelta {
+                name: n,
+                delta: String::new(),
+            });
+        }
+    }
+    if let Some(Value::Array(pieces)) = fc.get_mut("partialArgs") {
+        for piece in pieces.iter_mut() {
+            let path = piece
+                .get("jsonPath")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let value = match piece.get_mut("stringValue").map(Value::take) {
+                Some(Value::String(s)) => s,
+                _ => String::new(),
+            };
+            if !value.is_empty() {
+                out.push(Ev::ToolCallPiece { path, value });
             }
         }
-        if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
-            for call in calls {
-                let name = call
-                    .pointer("/function/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let delta = call
-                    .pointer("/function/arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if !name.is_empty() || !delta.is_empty() {
-                    out.push(Ev::ToolCallDelta { name, delta });
-                }
-            }
-        }
+    }
+    if let Some(args) = fc.remove("args") {
+        out.push(Ev::ToolCallDelta {
+            name: String::new(),
+            delta: args.to_string(),
+        });
     }
 }
 
@@ -404,6 +431,10 @@ mod tests {
 
     fn chunk(text: &str) -> String {
         format!("data: {text}\n\n")
+    }
+
+    fn text_frame(text: &str) -> String {
+        chunk(&json!({ "candidates": [{ "content": { "parts": [{ "text": text }] } }] }).to_string())
     }
 
     #[tokio::test]
@@ -433,11 +464,9 @@ mod tests {
     #[tokio::test]
     async fn sse_lines_parse_in_place() {
         let (tx, mut rx) = mpsc::channel::<Ev>(8);
-        let payload = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
-        let stream =
-            futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(Bytes::from(
-                format!(": comment\n\n{}\n\ndata: [DONE]\n\n", chunk(payload)),
-            ))]);
+        let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
+            Bytes::from(format!(": comment\n\n{}\n\ndata: [DONE]\n\n", text_frame("hi"))),
+        )]);
         pump_sse_with_limit(stream, tx, 1024).await;
         assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "hi"));
         assert!(rx.recv().await.is_none(), "comment/[DONE] produce nothing");
@@ -449,7 +478,7 @@ mod tests {
         // the spec dispatches the pending event at end of file.
         let (tx, mut rx) = mpsc::channel::<Ev>(8);
         let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
-            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}"),
+            Bytes::from(text_frame("tail")),
         )]);
         pump_sse_with_limit(stream, tx, 1024).await;
         assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "tail"));
@@ -475,7 +504,7 @@ mod tests {
     async fn single_json_pump_parses_and_respects_the_cap() {
         // Split across chunks: streaming accumulation must reassemble and
         // parse the complete single-JSON body.
-        let body = r#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+        let body = r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#;
         let bytes = body.as_bytes();
         let (tx, mut rx) = mpsc::channel::<Ev>(8);
         let stream = futures_util::stream::iter(vec![
@@ -483,9 +512,8 @@ mod tests {
             Ok::<Bytes, std::convert::Infallible>(Bytes::copy_from_slice(&bytes[10..])),
         ]);
         pump_single(stream, tx).await;
-        // finish_reason is extracted before the message fields.
-        assert!(matches!(rx.recv().await, Some(Ev::Finish("STOP"))));
         assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "hi"));
+        assert!(matches!(rx.recv().await, Some(Ev::Finish(f)) if f == "STOP"));
         assert!(rx.recv().await.is_none());
     }
 
@@ -550,13 +578,7 @@ mod tests {
         // TCP coalesces several SSE events into one read; the cursor-based
         // line walk must emit every event exactly once, in order.
         let (tx, mut rx) = mpsc::channel::<Ev>(128);
-        let body: String = (0..50)
-            .map(|i| {
-                chunk(&format!(
-                    r#"{{"choices":[{{"delta":{{"content":"{i}"}}}}]}}"#
-                ))
-            })
-            .collect();
+        let body: String = (0..50).map(|i| text_frame(&i.to_string())).collect();
         let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
             Bytes::from(body),
         )]);
@@ -577,7 +599,7 @@ mod tests {
         // TCP chunk separately, corrupting a multi-byte char cut by the chunk
         // boundary into U+FFFD. Brute force: cut the SSE body at EVERY byte
         // offset (inside "你" = 3 bytes and "😀" = 4 bytes included).
-        let body = chunk(r#"{"choices":[{"delta":{"content":"你😀好"}}]}"#);
+        let body = text_frame("你😀好");
         let bytes = body.as_bytes().to_vec();
         for split in 1..bytes.len() {
             let (tx, mut rx) = mpsc::channel::<Ev>(8);
@@ -595,80 +617,71 @@ mod tests {
     }
 
     #[test]
-    fn delta_chunk_extracts_content_reasoning_and_tool_calls() {
-        let mut chunk = json!({
-            "choices": [{
-                "delta": {
-                    "reasoning_content": "thinking",
-                    "tool_calls": [
-                        { "id": "call_1", "type": "function", "function": { "name": "aps_emit_x", "arguments": "{\"content\":\"On" } }
-                    ]
-                },
-                "index": 0
-            }]
-        });
-        let mut out = Vec::new();
-        extract_oai(&mut chunk, &mut out);
-        assert_eq!(out.len(), 2);
-        assert!(matches!(&out[0], Ev::Thought(t) if t == "thinking"));
-        assert!(
-            matches!(&out[1], Ev::ToolCallDelta { name, delta } if name == "aps_emit_x" && delta == "{\"content\":\"On")
-        );
-        // Arguments continuation frames carry the id only (no name).
-        let mut chunk = json!({
-            "choices": [{ "delta": { "tool_calls": [ { "id": "call_1", "function": { "arguments": "ce upon" } } ] }, "finish_reason": null }]
-        });
-        let mut out = Vec::new();
-        extract_oai(&mut chunk, &mut out);
-        assert!(
-            matches!(&out[0], Ev::ToolCallDelta { name, delta } if name.is_empty() && delta == "ce upon")
-        );
-    }
-
-    #[test]
-    fn non_streaming_message_extracts_like_a_delta() {
-        let mut chunk = json!({
-            "choices": [{
-                "message": { "role": "assistant", "content": "answer", "reasoning_content": "deep" },
-                "finish_reason": "length"
+    fn frame_extracts_text_thought_and_function_call() {
+        let mut frame = json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": [
+                    { "text": "thinking", "thought": true },
+                    { "text": "answer" },
+                    { "functionCall": { "name": "emit_a1b2", "partialArgs": [
+                        { "jsonPath": "$.content", "stringValue": "Once upon", "willContinue": true }
+                    ] } },
+                    { "functionCall": { "partialArgs": [
+                        { "jsonPath": "$.content", "stringValue": " a time", "willContinue": false }
+                    ], "args": { "content": "Once upon a time" }, "willContinue": false } }
+                ] },
+                "finishReason": "STOP"
             }],
-            "usage": { "prompt_tokens": 3, "completion_tokens": 10, "total_tokens": 13,
-                       "completion_tokens_details": { "reasoning_tokens": 4 } }
+            "usageMetadata": { "promptTokenCount": 3, "candidatesTokenCount": 5, "thoughtsTokenCount": 2, "totalTokenCount": 10 }
         });
         let mut out = Vec::new();
-        extract_oai(&mut chunk, &mut out);
-        assert_eq!(out.len(), 4);
-        assert!(matches!(&out[0], Ev::Usage(u) if u["promptTokenCount"] == 3
-            && u["candidatesTokenCount"] == 6 && u["thoughtsTokenCount"] == 4 && u["totalTokenCount"] == 13));
-        assert!(matches!(&out[1], Ev::Finish("MAX_TOKENS")));
-        assert!(matches!(&out[2], Ev::Thought(t) if t == "deep"));
-        assert!(matches!(&out[3], Ev::Text(t) if t == "answer"));
+        extract_gemini(&mut frame, &mut out);
+        assert_eq!(out.len(), 8);
+        assert!(matches!(&out[0], Ev::Thought(t) if t == "thinking"));
+        assert!(matches!(&out[1], Ev::Text(t) if t == "answer"));
+        // Opening part: the name alone (empty args), then its pieces.
+        assert!(matches!(&out[2], Ev::ToolCallDelta { name, delta } if name == "emit_a1b2" && delta.is_empty()));
+        assert!(matches!(&out[3], Ev::ToolCallPiece { path, value } if path == "$.content" && value == "Once upon"));
+        assert!(matches!(&out[4], Ev::ToolCallPiece { path, value } if path == "$.content" && value == " a time"));
+        // Continuation parts carry no name: empty, never fabricated.
+        assert!(matches!(&out[5], Ev::ToolCallDelta { name, delta } if name.is_empty() && delta == r#"{"content":"Once upon a time"}"#));
+        assert!(matches!(&out[6], Ev::Finish(f) if f == "STOP"));
+        assert!(matches!(&out[7], Ev::Usage(u) if u["thoughtsTokenCount"] == 2));
     }
 
     #[test]
-    fn finish_reason_mapping_and_usage_without_details() {
-        let mut chunk = json!({
-            "choices": [{ "delta": {}, "finish_reason": "content_filter" }],
-            "usage": { "prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3 }
+    fn opening_call_without_args_and_string_thought_flag() {
+        let mut frame = json!({
+            "candidates": [{ "content": { "parts": [
+                { "functionCall": { "name": "emit_a1b2", "willContinue": true } },
+                { "text": "yes", "thought": "true" },
+                { "text": "no", "thought": "false" }
+            ] }, "finishReason": "FINISH_REASON_UNSPECIFIED" }]
         });
         let mut out = Vec::new();
-        extract_oai(&mut chunk, &mut out);
-        assert!(
-            matches!(&out[0], Ev::Usage(u) if u["candidatesTokenCount"] == 2 && u.get("thoughtsTokenCount").is_none())
-        );
-        assert!(matches!(&out[1], Ev::Finish("SAFETY")));
-        for (reason, want) in [
-            ("stop", "STOP"),
-            ("tool_calls", "STOP"),
-            ("length", "MAX_TOKENS"),
-        ] {
-            assert_eq!(map_finish_reason(reason), want);
-        }
-        // The final usage-only chunk carries empty choices: usage alone.
-        let mut chunk = json!({ "choices": [], "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 } });
+        extract_gemini(&mut frame, &mut out);
+        assert_eq!(out.len(), 3);
+        assert!(matches!(&out[0], Ev::ToolCallDelta { name, delta } if name == "emit_a1b2" && delta.is_empty()));
+        assert!(matches!(&out[1], Ev::Thought(t) if t == "yes"));
+        assert!(matches!(&out[2], Ev::Text(t) if t == "no"));
+    }
+
+    #[test]
+    fn blocked_prompt_and_absent_fields() {
+        let mut frame = json!({ "promptFeedback": { "blockReason": "SAFETY", "blockReasonMessage": "nsfw" } });
         let mut out = Vec::new();
-        extract_oai(&mut chunk, &mut out);
+        extract_gemini(&mut frame, &mut out);
+        assert!(matches!(&out[0], Ev::Blocked(b) if b == "SAFETY: nsfw"));
+
+        let mut frame = json!({ "candidates": [{ "content": { "parts": [] }, "finishReason": "OTHER" }], "usageMetadata": {} });
+        let mut out = Vec::new();
+        extract_gemini(&mut frame, &mut out);
         assert_eq!(out.len(), 1);
-        assert!(matches!(&out[0], Ev::Usage(_)));
+        assert!(matches!(&out[0], Ev::Finish(f) if f == "OTHER"));
+
+        let mut frame = json!({ "candidates": [{ "content": { "parts": [{ "text": "" }] } }] });
+        let mut out = Vec::new();
+        extract_gemini(&mut frame, &mut out);
+        assert!(out.is_empty(), "empty shell text produces nothing");
     }
 }

@@ -7,9 +7,9 @@
 Gemini-native) API: it accepts standard LLM chat requests on an
 OpenAI-compatible endpoint (`/v1/chat/completions`, `/v1/models`) and a
 Gemini-native endpoint (`/v1beta/...`), sanitizes and rebuilds the payload,
-and forwards it to Vertex's OpenAI-compatible endpoint
-(`…/endpoints/openapi/chat/completions`), then streams the response back in
-the client's protocol.
+and forwards it to Vertex AI's official Gemini endpoint
+(`…/publishers/google/models/{model}:generateContent` / `:streamGenerateContent?alt=sse`),
+then streams the response back in the client's protocol.
 
 ## Features
 
@@ -17,24 +17,24 @@ the client's protocol.
   and JSON) and `GET /v1/models`.
 - **Gemini-native endpoint** — `POST /v1beta/models/{model}:generateContent`,
   `:streamGenerateContent` (SSE), `GET /v1beta/models`.
-- **One upstream surface** — Vertex AI in express mode through its
-  OpenAI-compatible endpoint. Express API key, project-pinned `global`
-  location, no masquerade.
+- **One upstream surface** — Vertex AI in express mode through its official
+  Gemini `generateContent` surface, authenticated with the express API key
+  (`x-goog-api-key`), project-pinned `global` location, no masquerade. (The
+  OpenAI-compatible Vertex endpoint is not usable with an API key: it answers
+  401 "API keys are not supported by this API".)
 - **Payload rebuilding (never pass-through)** — penalty parameters, `top_k`,
   `max_tokens` and client tools are stripped, sampling parameters follow the
   model profile, the thinking level is forced per configuration (or the model
   family default), and a full safety block (`BLOCK_NONE`) is injected on
-  every request. The system prompt is always forwarded as the `system`
-  message.
+  every request. The system prompt is always forwarded as `systemInstruction`.
 - **Model routing built from `model.json`** — every listed model is exposed
   twice: `gemini-4-argon` (normal) and `bypass-gemini-4-argon` (tool-call
   bypass). Both endpoints honor both names.
 - **Tool-call bypass (anti-truncation)** — on a `bypass-` alias the model
   delivers its whole reply through one synthetic function call instead of the
   prose stream, and the gateway turns the argument back into normal text.
-  Function arguments are streamed incrementally
-  (`stream_function_call_arguments`), so a bypass stream is a real stream.
-  See [Tool-call bypass](#tool-call-bypass-anti-truncation).
+  The argument streams incrementally (`streamFunctionCallArguments` →
+  `partialArgs` pieces), so a bypass stream is a real stream.
 - **Multimodal input** — text + images (base64 data URLs, or remote http(s)
   images fetched server-side with SSRF protection).
 - **Thought transparency** — reasoning comes back as `reasoning_content` on
@@ -123,19 +123,27 @@ External output filters scan the model's **prose stream**. On a `bypass-`
 alias the gateway declares one synthetic function (random name, a single
 required `content` string), appends a control instruction to the end of the
 conversation telling the model to deliver the whole reply through it, and
-turns `tool_calls.function.arguments` back into normal text on the way out.
-The system message is never touched.
+turns the function call's `content` argument back into normal text on the
+way out. The system instruction is never touched. The instruction and tool
+texts are copied verbatim from the reference gateways (an interactive-fiction
+delivery channel): no bypass wording, no commanding tone.
 
 - One call carries the whole reply: there are no continuation turns and no
   "are you done?" prompts.
-- Arguments are streamed incrementally (`extra_body.google.stream_function_call_arguments`),
-  unescaped as they arrive; escape sequences and surrogate pairs split across
-  frames are held back until complete, so Chinese and emoji survive any
-  frame boundary. A truncated argument still hands out everything that
-  arrived.
-- `tool_choice` is `auto`: a model that ignores the instruction still answers
-  in plain text, which is delivered as-is (with a `WARN` in the log).
-- The OpenAI-compatible endpoint is silent until the argument string starts:
+- Arguments stream incrementally (`toolConfig.functionCallingConfig.streamFunctionCallArguments`):
+  the reply arrives as `partialArgs` pieces (`$.content` / `stringValue`,
+  already unescaped) and each piece goes straight to the client; the complete
+  `args` at the end are folded against what already streamed, so only the
+  missing tail is added and nothing is repeated. Should upstream ignore the
+  flag and deliver the call in one piece, the reply lands in one block at the
+  end of the stream (logged, not an error).
+- Pieces are decoded text fragments, so a multi-byte character can never be
+  cut by a frame boundary (and the SSE pump decodes complete lines only);
+  a malformed or truncated argument still hands out everything that arrived
+  through the repair chain.
+- `tool_choice` stays free (no `mode`): a model that ignores the instruction
+  still answers in plain text, which is delivered as-is (an `INFO` log line).
+- Upstream is silent until generation starts:
   bypass streams send `: keep-alive` every 3s and get a 300s first-response
   budget instead of 30s.
 - A reply whose last XML/HTML tag is left open is delivered as-is and flagged
@@ -230,7 +238,7 @@ aps2api/
     ├── router.rs                    # model.json -> alias table, bypass- routing
     └── channels/
         ├── mod.rs                   # upstream byte pumps + chat.completions -> events (§13)
-        └── express.rs               # express channel: OpenAI-compatible endpoint (§5)
+        └── express.rs               # express channel: official Gemini endpoint (§5)
 ```
 
 ## License

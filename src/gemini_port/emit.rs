@@ -27,6 +27,8 @@ pub struct GeminiEmitter {
     sent_role: bool,
     saw_content: bool,
     finish_reason: Option<String>,
+    /// promptFeedback.blockReason when the prompt itself was refused.
+    blocked: Option<String>,
     usage: Option<Value>,
     // Non-streaming aggregation.
     parts: Vec<Value>,
@@ -40,6 +42,7 @@ impl GeminiEmitter {
             sent_role: false,
             saw_content: false,
             finish_reason: None,
+            blocked: None,
             usage: None,
             parts: Vec::new(),
         }
@@ -90,9 +93,16 @@ impl GeminiEmitter {
                 ));
             }
             Ev::Finish(f) => {
-                self.finish_reason = Some(f.to_string());
+                self.finish_reason = Some(f.clone());
                 out.push(Self::with_model(json!({
                     "candidates": [{ "finishReason": f, "index": 0 }],
+                    "modelVersion": self.model_version,
+                })));
+            }
+            Ev::Blocked(b) => {
+                self.blocked = Some(b.clone());
+                out.push(Self::with_model(json!({
+                    "promptFeedback": { "blockReason": b },
                     "modelVersion": self.model_version,
                 })));
             }
@@ -104,7 +114,7 @@ impl GeminiEmitter {
                 })));
             }
             // Consumed by the pipeline's bypass extractor before they get here.
-            Ev::ToolCallDelta { .. } => {}
+            Ev::ToolCallDelta { .. } | Ev::ToolCallPiece { .. } => {}
             Ev::Error(_) => unreachable!("errors routed through on_error"),
         }
         out
@@ -127,6 +137,11 @@ impl GeminiEmitter {
 
     /// §13.4 empty-response diagnosis (mirrors oai::emit).
     fn empty_diagnosis(&self) -> String {
+        if let Some(b) = &self.blocked {
+            return format!(
+                "\n\n[aps2api] 上游拦截了本次回复(promptFeedback.blockReason={b})，没有正文输出。"
+            );
+        }
         match &self.finish_reason {
             Some(f) => format!("\n\n[aps2api] 上游结束但未输出正文(finishReason={f})。"),
             None => {
@@ -175,9 +190,10 @@ impl GeminiEmitter {
                 self.saw_content = true;
                 self.parts.push(json!({ "text": t, "thought": true }));
             }
-            Ev::Finish(f) => self.finish_reason = Some(f.to_string()),
+            Ev::Finish(f) => self.finish_reason = Some(f.clone()),
+            Ev::Blocked(b) => self.blocked = Some(b.clone()),
             Ev::Usage(u) => self.usage = Some(u.clone()),
-            Ev::ToolCallDelta { .. } => {}
+            Ev::ToolCallDelta { .. } | Ev::ToolCallPiece { .. } => {}
             Ev::Error(_) => {}
         }
     }
@@ -198,6 +214,9 @@ impl GeminiEmitter {
         }
         let mut root = Map::new();
         root.insert("candidates".into(), json!([Value::Object(candidate)]));
+        if let Some(b) = &self.blocked {
+            root.insert("promptFeedback".into(), json!({ "blockReason": b }));
+        }
         if let Some(u) = &self.usage {
             root.insert("usageMetadata".into(), u.clone());
         }
@@ -235,10 +254,30 @@ mod tests {
     #[test]
     fn finish_and_usage_emitted_verbatim() {
         let mut em = GeminiEmitter::new("m", true);
-        let o1 = em.on_event(&Ev::Finish("STOP"));
+        let o1 = em.on_event(&Ev::Finish("STOP".into()));
         assert!(String::from_utf8_lossy(&o1[0]).contains(r#""finishReason":"STOP""#));
         let o2 = em.on_event(&Ev::Usage(json!({"totalTokenCount": 9})));
         assert!(String::from_utf8_lossy(&o2[0]).contains(r#""usageMetadata""#));
+    }
+
+    #[test]
+    fn blocked_prompt_is_passed_through_as_prompt_feedback() {
+        let mut em = GeminiEmitter::new("m", true);
+        let out = em.on_event(&Ev::Blocked("SAFETY".into()));
+        let s = String::from_utf8_lossy(&out[0]).to_string();
+        assert!(s.contains(r#""promptFeedback":{"blockReason":"SAFETY"}"#), "{s}");
+        let end = em.on_stream_end();
+        let s = String::from_utf8_lossy(&end[0]).to_string();
+        assert!(s.contains("blockReason=SAFETY"), "{s}");
+
+        let mut em = GeminiEmitter::new("m", false);
+        em.on_event(&Ev::Blocked("OTHER".into()));
+        let v = em.take_result();
+        assert_eq!(v["promptFeedback"]["blockReason"], "OTHER");
+        assert!(v["candidates"][0]["content"]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("blockReason=OTHER"));
     }
 
     #[test]
@@ -260,7 +299,7 @@ mod tests {
         let mut em = GeminiEmitter::new("m", false);
         em.on_event(&Ev::Text("a".into()));
         em.on_event(&Ev::Text("b".into()));
-        em.on_event(&Ev::Finish("STOP"));
+        em.on_event(&Ev::Finish("STOP".into()));
         em.on_event(&Ev::Usage(
             json!({"promptTokenCount": 3, "candidatesTokenCount": 4, "totalTokenCount": 7}),
         ));
@@ -298,7 +337,7 @@ mod tests {
         // finishReason -> note carrying the reason; nothing at all -> generic
         // hint (§13.4, aligned with OAI).
         let mut em = GeminiEmitter::new("m", false);
-        em.on_event(&Ev::Finish("SAFETY"));
+        em.on_event(&Ev::Finish("SAFETY".into()));
         let v = em.take_result();
         let text = v["candidates"][0]["content"]["parts"][0]["text"]
             .as_str()
@@ -306,7 +345,7 @@ mod tests {
         assert!(text.contains("finishReason=SAFETY"));
 
         let mut em = GeminiEmitter::new("m", true);
-        let _ = em.on_event(&Ev::Finish("MAX_TOKENS"));
+        let _ = em.on_event(&Ev::Finish("MAX_TOKENS".into()));
         let end = em.on_stream_end();
         let joined = end
             .iter()

@@ -6,11 +6,15 @@ use serde_json::{json, Value};
 
 use crate::ir::{Ev, UpstreamError};
 
+/// Gemini finishReason → OpenAI finish_reason (reference §5.4 table):
+/// MAX_TOKENS → length, the safety family → content_filter, everything
+/// else (STOP, tool-call hiccups, OTHER) → stop.
 fn map_finish_reason(reason: &str) -> &'static str {
     match reason {
         "MAX_TOKENS" => "length",
-        "SAFETY" => "content_filter",
-        // STOP and absent reason both mean a normal stop.
+        "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "LANGUAGE"
+        | "IMAGE_SAFETY" | "IMAGE_OTHER" | "IMAGE_RECITATION" | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_BLOCKLIST" | "IMAGE_SPII" => "content_filter",
         _ => "stop",
     }
 }
@@ -49,9 +53,11 @@ pub struct OaiEmitter {
     sent_role: bool,
     saw_content: bool,
     finish_reason: Option<&'static str>,
+    /// promptFeedback.blockReason when the prompt itself was refused.
+    blocked: Option<String>,
     /// The upstream reason as it arrived (MAX_TOKENS / SAFETY / STOP), for
     /// the empty-response diagnosis — `finish_reason` is already mapped.
-    upstream_finish: Option<&'static str>,
+    upstream_finish: Option<String>,
     usage: Option<Value>,
     // Non-streaming aggregation.
     content: String,
@@ -74,6 +80,7 @@ impl OaiEmitter {
             saw_content: false,
             finish_reason: None,
             upstream_finish: None,
+            blocked: None,
             usage: None,
             content: String::new(),
             reasoning: String::new(),
@@ -129,12 +136,19 @@ impl OaiEmitter {
                 out.push(self.chunk_bytes(&json!({ "reasoning_content": t }), None));
             }
             Ev::Finish(f) => {
-                self.upstream_finish = Some(f);
+                self.upstream_finish = Some(f.clone());
                 self.finish_reason = Some(map_finish_reason(f));
+            }
+            Ev::Blocked(b) => {
+                // No OAI wire shape exists for promptFeedback: remember it so
+                // the stream finishes with content_filter and the
+                // empty-response diagnosis names the interception (§13.4).
+                self.blocked = Some(b.clone());
+                self.finish_reason = Some("content_filter");
             }
             Ev::Usage(u) => self.usage = Some(map_usage(u)),
             // Consumed by the pipeline's bypass extractor before they get here.
-            Ev::ToolCallDelta { .. } => {}
+            Ev::ToolCallDelta { .. } | Ev::ToolCallPiece { .. } => {}
             Ev::Error(_) => unreachable!("errors routed through on_error"),
         }
         out
@@ -193,17 +207,26 @@ impl OaiEmitter {
             }
             Ev::Thought(t) => self.reasoning.push_str(t),
             Ev::Finish(f) => {
-                self.upstream_finish = Some(f);
+                self.upstream_finish = Some(f.clone());
                 self.finish_reason = Some(map_finish_reason(f));
             }
+            Ev::Blocked(b) => {
+                self.blocked = Some(b.clone());
+                self.finish_reason = Some("content_filter");
+            }
             Ev::Usage(u) => self.usage = Some(map_usage(u)),
-            Ev::ToolCallDelta { .. } => {}
+            Ev::ToolCallDelta { .. } | Ev::ToolCallPiece { .. } => {}
             Ev::Error(_) => {}
         }
     }
 
     fn empty_diagnosis(&self) -> String {
-        match self.upstream_finish {
+        if let Some(b) = &self.blocked {
+            return format!(
+                "\n\n[aps2api] 上游拦截了本次回复(promptFeedback.blockReason={b})，没有正文输出。"
+            );
+        }
+        match &self.upstream_finish {
             Some(f) => format!("\n\n[aps2api] 上游结束但未输出正文(finishReason={f})。"),
             None => {
                 "\n\n[aps2api] 上游流已结束但未输出任何正文。请检查上游凭据或稍后重试。".to_string()
@@ -247,7 +270,31 @@ mod tests {
         assert_eq!(map_finish_reason("STOP"), "stop");
         assert_eq!(map_finish_reason("MAX_TOKENS"), "length");
         assert_eq!(map_finish_reason("SAFETY"), "content_filter");
+        assert_eq!(map_finish_reason("RECITATION"), "content_filter");
+        assert_eq!(map_finish_reason("MALFORMED_FUNCTION_CALL"), "stop");
         assert_eq!(map_finish_reason(""), "stop");
+    }
+
+    #[test]
+    fn blocked_prompt_finishes_content_filter_with_interception_note() {
+        let mut em = OaiEmitter::new("m", false, true);
+        let _ = em.on_event(&Ev::Blocked("SAFETY".into()));
+        let end = em.on_stream_end();
+        let joined = end
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .collect::<String>();
+        assert!(joined.contains(r#""finish_reason":"content_filter""#), "{joined}");
+        assert!(joined.contains("blockReason=SAFETY"), "{joined}");
+
+        let mut em = OaiEmitter::new("m", false, false);
+        em.on_event(&Ev::Blocked("OTHER".into()));
+        let v = em.take_result();
+        assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
+        assert!(v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("blockReason=OTHER"));
     }
 
     #[test]
@@ -262,7 +309,7 @@ mod tests {
         let s2 = String::from_utf8_lossy(&out[1]);
         assert!(s2.contains(r#""content":"hello""#));
 
-        let _ = em.on_event(&Ev::Finish("STOP"));
+        let _ = em.on_event(&Ev::Finish("STOP".into()));
         let end = em.on_stream_end();
         let joined = end
             .iter()
@@ -278,7 +325,7 @@ mod tests {
         let _ = em.on_event(&Ev::Usage(
             json!({"promptTokenCount": 5, "candidatesTokenCount": 7, "totalTokenCount": 12}),
         ));
-        let _ = em.on_event(&Ev::Finish("STOP"));
+        let _ = em.on_event(&Ev::Finish("STOP".into()));
         let end = em.on_stream_end();
         let joined = end
             .iter()
@@ -293,7 +340,7 @@ mod tests {
         let mut em = OaiEmitter::new("m", false, false);
         em.on_event(&Ev::Thought("thinking".into()));
         em.on_event(&Ev::Text("answer".into()));
-        em.on_event(&Ev::Finish("MAX_TOKENS"));
+        em.on_event(&Ev::Finish("MAX_TOKENS".into()));
         em.on_event(&Ev::Usage(
             json!({"promptTokenCount": 1, "candidatesTokenCount": 2, "totalTokenCount": 3}),
         ));
@@ -307,7 +354,7 @@ mod tests {
     #[test]
     fn stream_empty_response_gets_a_diagnosis_after_the_role_chunk() {
         let mut em = OaiEmitter::new("m", false, true);
-        let _ = em.on_event(&Ev::Finish("MAX_TOKENS"));
+        let _ = em.on_event(&Ev::Finish("MAX_TOKENS".into()));
         let end = em.on_stream_end();
         let first = String::from_utf8_lossy(&end[0]).to_string();
         assert!(first.contains(r#""role":"assistant""#), "{first}");

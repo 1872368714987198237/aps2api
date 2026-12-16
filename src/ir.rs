@@ -1,6 +1,6 @@
 //! Internal representation (ir): a Gemini-shaped payload plus request meta.
 //! Both client-facing ports (OAI / Gemini) parse into this shape; the rewrite
-//! layer turns it into the upstream OpenAI-compatible request (§8).
+//! layer turns it into the official Gemini `GenerateContentRequest` (§8).
 
 use serde_json::Value;
 
@@ -100,18 +100,26 @@ impl UpstreamError {
 pub enum Ev {
     Text(String),
     Thought(String),
-    /// `tool_calls[].function.arguments` increment — the COMPLETE argument
-    /// string on the non-streaming path and on a stream that delivers the call
-    /// in one piece, a fragment on a `stream_function_call_arguments` stream.
-    /// `name` is only set on the first increment of a call. Only the bypass
-    /// extractor consumes these (bypass.rs); the pipeline drops them
-    /// everywhere else.
+    /// A `functionCall` part carrying COMPLETE `args` (serialized to JSON
+    /// text). `name` is set when the part carries one; continuation parts
+    /// after the opening one carry `partialArgs` only (see `ToolCallPiece`).
+    /// Only the bypass extractor consumes these (bypass.rs); the pipeline
+    /// drops them everywhere else (no client tool is ever declared).
     ToolCallDelta {
         name: String,
         delta: String,
     },
-    /// Normalized finishReason (MAX_TOKENS / SAFETY / STOP).
-    Finish(&'static str),
+    /// One `functionCall.partialArgs[]` piece (`streamFunctionCallArguments`
+    /// streams the argument string in decoded fragments): `path` is the
+    /// `jsonPath` (`$.content` for the transport tool's reply), `value` the
+    /// `stringValue` fragment.
+    ToolCallPiece { path: String, value: String },
+    /// Raw upstream finishReason (STOP / MAX_TOKENS / SAFETY / ...): the
+    /// Gemini port passes it through, the OAI port maps it.
+    Finish(String),
+    /// promptFeedback.blockReason: the prompt itself was refused; no text
+    /// follows.
+    Blocked(String),
     /// usageMetadata in the Gemini shape (promptTokenCount / candidatesTokenCount
     /// / thoughtsTokenCount / totalTokenCount); may be absent.
     Usage(Value),

@@ -1,12 +1,12 @@
 //! Outbound request rewriting (spec §8).
 //!
 //! RED LINE: a client request body is never forwarded upstream as-is. The
-//! upstream request (an OpenAI chat.completions body for Vertex's
-//! OpenAI-compatible endpoint) is always rebuilt from parsed fields: penalty
-//! params / max tokens / top_k / client tools are unconditionally removed,
-//! sampling params follow the model profile, the thinking level follows the
-//! §8.3 matrix, and the safety block is injected. The system prompt is
-//! forwarded as the leading `system` message — never merged into a user turn.
+//! upstream request (the official Gemini `GenerateContentRequest`) is always
+//! rebuilt from parsed fields: penalty params / max tokens / top_k / client
+//! tools are unconditionally removed, sampling params follow the model
+//! profile, the thinking level follows the §8.3 matrix, and the safety block
+//! is injected. The system prompt stays `systemInstruction` — it is never
+//! degraded into a user turn.
 
 use serde_json::{json, Map, Value};
 
@@ -71,100 +71,50 @@ fn thinking_level_for(profile: &Profile, forced: &str) -> String {
     }
 }
 
-/// systemInstruction parts → one text.
-fn system_text(system: &Value) -> String {
-    let mut out = Vec::new();
-    if let Some(parts) = system.get("parts").and_then(Value::as_array) {
-        for p in parts {
-            if let Some(t) = p.get("text").and_then(Value::as_str) {
-                out.push(t.to_string());
-            }
-        }
-    } else if let Some(t) = system.get("text").and_then(Value::as_str) {
-        out.push(t.to_string());
-    }
-    out.join("\n")
-}
-
-/// One Gemini content turn → one OpenAI message. Images become `image_url`
-/// data URLs. Every replayed model turn carries the thought-signature
-/// sentinel: the gateway never holds real signatures, and a missing or
-/// fabricated one is a 400 on function-call turns and a quality loss on text
-/// turns — skipping validation is the stable choice (user decision).
-fn turn_to_message(turn: &Value) -> Value {
-    let role = match turn.get("role").and_then(Value::as_str) {
-        Some("model") => "assistant",
-        _ => "user",
-    };
-    let mut text = String::new();
-    let mut media: Vec<Value> = Vec::new();
-    if let Some(parts) = turn.get("parts").and_then(Value::as_array) {
-        for part in parts {
-            if let Some(t) = part.get("text").and_then(Value::as_str) {
-                text.push_str(t);
-                continue;
-            }
-            if let Some(inline) = part.get("inlineData") {
-                let mime = inline
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/png");
-                let data = inline.get("data").and_then(Value::as_str).unwrap_or("");
-                if !data.is_empty() {
-                    media.push(json!({
-                        "type": "image_url",
-                        "image_url": { "url": format!("data:{mime};base64,{data}") }
-                    }));
-                }
-            }
-        }
-    }
-    let mut msg = Map::new();
-    msg.insert("role".into(), json!(role));
-    if media.is_empty() {
-        msg.insert("content".into(), json!(text));
-    } else {
-        let mut parts = Vec::new();
-        if !text.is_empty() {
-            parts.push(json!({ "type": "text", "text": text }));
-        }
-        parts.extend(media);
-        msg.insert("content".into(), Value::Array(parts));
-    }
-    if role == "assistant" {
-        msg.insert(
-            "extra_content".into(),
-            json!({ "google": { "thought_signature": SKIP_SIGNATURE } }),
-        );
-    }
-    Value::Object(msg)
-}
-
-/// Client Gemini `thinkingConfig` (camelCase) → `google.thinking_config`
-/// (snake_case); the level is clamped onto the model's legal set.
-fn snake_thinking(tc: &Map<String, Value>, profile: &Profile) -> Map<String, Value> {
-    let mut out = Map::new();
-    for (k, v) in tc {
-        let key = match k.as_str() {
-            "thinkingLevel" => "thinking_level",
-            "thinkingBudget" => "thinking_budget",
-            "includeThoughts" => "include_thoughts",
-            other => other,
-        };
-        if key == "thinking_level" {
-            if let Some(level) = v.as_str() {
-                let level = modelcaps::clamp_level(&normalize_level_word(level), &profile.levels);
-                out.insert(key.to_string(), json!(level.to_uppercase()));
-            }
+/// Every replayed model turn carries the thought-signature sentinel: the
+/// gateway never holds real signatures, and a missing or fabricated one is a
+/// 400 on function-call turns and a quality loss on text turns — skipping
+/// validation is the stable choice (user decision). It goes on the first
+/// functionCall part of the turn, or the first part when there is none, and
+/// never overwrites a value already present (the Gemini port already puts
+/// the sentinel where the client had a signature).
+fn sign_model_turns(contents: &mut [Value]) {
+    for turn in contents {
+        if turn.get("role").and_then(Value::as_str) != Some("model") {
             continue;
         }
-        out.insert(key.to_string(), v.clone());
+        let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let target = parts
+            .iter()
+            .position(|p| p.get("functionCall").is_some())
+            .unwrap_or(0);
+        if let Some(obj) = parts
+            .get_mut(target)
+            .and_then(Value::as_object_mut)
+        {
+            if !obj.contains_key("thoughtSignature") {
+                obj.insert("thoughtSignature".into(), json!(SKIP_SIGNATURE));
+            }
+        }
+    }
+}
+
+/// Client Gemini `thinkingConfig` (camelCase) with the level clamped onto
+/// the model's legal set; every other key passes as-is.
+fn clamp_thinking(tc: &Map<String, Value>, profile: &Profile) -> Map<String, Value> {
+    let mut out = tc.clone();
+    if let Some(level) = out.get("thinkingLevel").and_then(Value::as_str) {
+        let level = modelcaps::clamp_level(&normalize_level_word(level), &profile.levels);
+        out.insert("thinkingLevel".into(), json!(level.to_uppercase()));
     }
     out
 }
 
-/// Build the upstream chat.completions body from the ir (spec §5.2). The
-/// channel adds `model` and `stream`. Consumes the ir's
+/// Build the upstream Gemini request body from the ir (spec §5.2): the
+/// channel posts it to `.../models/{model}:generateContent` (or
+/// `:streamGenerateContent?alt=sse`). Consumes the ir's
 /// contents/system/generation_config by move (the handlers read only the
 /// model/bypass/stream metadata afterwards).
 pub fn build_request(ir: &mut Ir, port: PortKind, forced_level: &str, profile: &Profile) -> Value {
@@ -172,89 +122,70 @@ pub fn build_request(ir: &mut Ir, port: PortKind, forced_level: &str, profile: &
     // port handlers never touch them after this call. Contents can carry
     // megabytes of base64 images; a deep clone per request is hot-path cost
     // for nothing.
-    let contents = std::mem::take(&mut ir.contents);
+    let mut contents = std::mem::take(&mut ir.contents);
+    sign_model_turns(&mut contents);
     let system = ir.system.take();
 
-    // ---- messages: system first, never degraded (§8.5) ----
-    let mut messages = Vec::with_capacity(contents.len() + 1);
-    if let Some(sys) = &system {
-        let text = system_text(sys);
-        if !text.is_empty() {
-            messages.push(json!({ "role": "system", "content": text }));
-        }
-    }
-    for turn in &contents {
-        messages.push(turn_to_message(turn));
-    }
-
-    // ---- sampling + structured output (§8.1 / §8.2) ----
+    // ---- generationConfig (§8.1 / §8.2 / §8.3) ----
     let client = match ir.generation_config.take() {
         Value::Object(map) => map,
         _ => Map::new(),
     };
-    let mut body = Map::new();
-    body.insert("messages".into(), Value::Array(messages));
-    body.insert("stream".into(), json!(ir.stream));
-    // Usage is always requested on streams; each port decides whether to
-    // show it. `stream_options` is only legal with `stream: true`.
-    if ir.stream {
-        body.insert("stream_options".into(), json!({ "include_usage": true }));
-    }
+    let mut gc = Map::new();
     let sampling_allowed = !profile.sampling_deprecated;
-    for (client_key, upstream_key) in [("temperature", "temperature"), ("topP", "top_p")] {
+    for key in ["temperature", "topP"] {
         if sampling_allowed {
-            if let Some(v) = client.get(client_key) {
-                body.insert(upstream_key.to_string(), v.clone());
+            if let Some(v) = client.get(key) {
+                gc.insert(key.to_string(), v.clone());
             }
         }
     }
-    if let Some(seed) = client.get("seed") {
-        body.insert("seed".into(), seed.clone());
-    }
-    if let Some(Value::Array(stops)) = client.get("stopSequences") {
-        if !stops.is_empty() {
-            body.insert("stop".into(), Value::Array(stops.clone()));
-        }
-    }
-    if client.get("responseMimeType").and_then(Value::as_str) == Some("application/json") {
-        let format = match client.get("responseSchema") {
-            Some(schema) => {
-                json!({ "type": "json_schema", "json_schema": { "name": "response", "schema": schema } })
+    for key in [
+        "stopSequences",
+        "seed",
+        "responseMimeType",
+        "responseSchema",
+        "responseLogprobs",
+        "logprobs",
+        "mediaResolution",
+    ] {
+        if let Some(v) = client.get(key) {
+            if !v.is_null() {
+                gc.insert(key.to_string(), v.clone());
             }
-            None => json!({ "type": "json_object" }),
-        };
-        body.insert("response_format".into(), format);
+        }
     }
 
     // ---- thinkingConfig matrix (§8.3) ----
-    let mut thinking = match (
-        port == PortKind::Gemini && forced_level.is_empty(),
-        client.get("thinkingConfig"),
-    ) {
-        (true, Some(Value::Object(tc))) => snake_thinking(tc, profile),
-        _ => {
-            let mut m = Map::new();
-            m.insert(
-                "thinking_level".into(),
-                json!(thinking_level_for(profile, forced_level).to_uppercase()),
-            );
-            m.insert("include_thoughts".into(), json!(true));
-            m
-        }
+    let thinking: Option<Value> = if port == PortKind::Gemini && forced_level.is_empty() {
+        // Pass the client's thinkingConfig through, level clamped.
+        client
+            .get("thinkingConfig")
+            .and_then(Value::as_object)
+            .map(|tc| Value::Object(clamp_thinking(tc, profile)))
+    } else {
+        Some(json!({
+            "thinkingLevel": thinking_level_for(profile, forced_level).to_uppercase(),
+            "includeThoughts": true,
+        }))
     };
-    if thinking.is_empty() {
-        thinking.insert(
-            "thinking_level".into(),
-            json!(profile.default_level.to_uppercase()),
-        );
+    if let Some(t) = thinking {
+        gc.insert("thinkingConfig".into(), t);
     }
+    // Everything else the client sent (penalties, topK, maxOutputTokens,
+    // tools, toolConfig, ...) never leaves this function — it is not copied.
 
     // ---- assemble ----
-    let mut google = Map::new();
-    google.insert("thinking_config".into(), Value::Object(thinking));
-    google.insert("safety_settings".into(), Value::Array(safety_settings()));
-    body.insert("extra_body".into(), json!({ "google": google }));
-    Value::Object(body)
+    let mut payload = Map::new();
+    payload.insert("contents".into(), Value::Array(contents));
+    if let Some(sys) = system {
+        payload.insert("systemInstruction".into(), sys);
+    }
+    if !gc.is_empty() {
+        payload.insert("generationConfig".into(), Value::Object(gc));
+    }
+    payload.insert("safetySettings".into(), Value::Array(safety_settings()));
+    Value::Object(payload)
 }
 
 #[cfg(test)]
@@ -298,25 +229,21 @@ mod tests {
             "",
             &modelcaps::profile("gemini-3.1-pro"),
         );
-        assert_eq!(p["temperature"], 0.7);
+        let g = &p["generationConfig"];
+        assert_eq!(g["temperature"], 0.7);
+        assert_eq!(g["stopSequences"], json!(["END"]));
         for key in [
-            "top_k",
-            "max_tokens",
+            "topK",
             "maxOutputTokens",
-            "presence_penalty",
-            "frequency_penalty",
-            "tools",
-            "tool_choice",
+            "presencePenalty",
+            "frequencyPenalty",
         ] {
+            assert!(g.get(key).is_none(), "{key}");
+        }
+        for key in ["tools", "toolConfig", "model", "stream"] {
             assert!(p.get(key).is_none(), "{key}");
         }
-        assert_eq!(p["stop"], json!(["END"]));
-        assert_eq!(p["stream"], false);
-        assert!(
-            p.get("stream_options").is_none(),
-            "only legal with stream: true"
-        );
-        assert!(p.get("model").is_none(), "the channel sets the model id");
+        assert_eq!(p["safetySettings"].as_array().unwrap().len(), 8);
     }
 
     #[test]
@@ -331,14 +258,16 @@ mod tests {
             "",
             &modelcaps::profile("gemini-3.6-flash"),
         );
-        assert!(p.get("temperature").is_none());
-        assert!(p.get("top_p").is_none());
+        assert!(p["generationConfig"].get("temperature").is_none());
+        assert!(p["generationConfig"].get("topP").is_none());
     }
 
     #[test]
-    fn system_is_forwarded_as_the_leading_system_message() {
+    fn system_instruction_stays_a_system_instruction() {
         let mut ir = ir_for("gemini-4-argon", json!({}));
-        ir.system = Some(json!({ "parts": [{ "text": "be nice" }, { "text": "really" }] }));
+        let sys = json!({ "role": "user", "parts": [{ "text": "be nice" }, { "text": "really" }] });
+        ir.system = Some(sys.clone());
+        // No user turn at all: the system role is still never degraded.
         ir.contents = vec![json!({"role": "model", "parts": [{"text": "ok"}]})];
         let p = build_request(
             &mut ir,
@@ -346,18 +275,14 @@ mod tests {
             "",
             &modelcaps::profile("gemini-4-argon"),
         );
-        let messages = p["messages"].as_array().unwrap();
-        assert_eq!(
-            messages[0],
-            json!({ "role": "system", "content": "be nice\nreally" })
-        );
-        // No user turn anywhere: the system role is still never degraded.
-        assert_eq!(messages[1]["role"], "assistant");
-        assert_eq!(messages[1]["content"], "ok");
+        assert_eq!(p["systemInstruction"], sys);
+        let contents = p["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["role"], "model");
     }
 
     #[test]
-    fn assistant_messages_carry_the_signature_sentinel_and_images_become_data_urls() {
+    fn model_turns_carry_the_signature_sentinel_and_images_pass_through() {
         let mut ir = ir_for("gemini-4-argon", json!({}));
         ir.contents = vec![
             json!({"role": "user", "parts": [
@@ -365,6 +290,11 @@ mod tests {
                 { "inlineData": { "mimeType": "image/png", "data": "AA" } }
             ]}),
             json!({"role": "model", "parts": [{"text": "a cat"}]}),
+            // A turn the Gemini port already signed keeps its value.
+            json!({"role": "model", "parts": [
+                { "text": "signed", "thoughtSignature": "x" },
+                { "functionCall": { "name": "f", "args": {} } }
+            ]}),
         ];
         let p = build_request(
             &mut ir,
@@ -372,21 +302,14 @@ mod tests {
             "",
             &modelcaps::profile("gemini-4-argon"),
         );
-        let messages = p["messages"].as_array().unwrap();
-        assert_eq!(messages[0]["role"], "user");
-        assert_eq!(
-            messages[0]["content"],
-            json!([
-                { "type": "text", "text": "what is this?" },
-                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA" } }
-            ])
-        );
-        assert!(messages[0].get("extra_content").is_none());
-        assert_eq!(messages[1]["role"], "assistant");
-        assert_eq!(
-            messages[1]["extra_content"]["google"]["thought_signature"],
-            SKIP_SIGNATURE
-        );
+        let contents = p["contents"].as_array().unwrap();
+        assert_eq!(contents[0]["parts"][0].get("thoughtSignature"), None);
+        assert_eq!(contents[0]["parts"][1]["inlineData"]["data"], "AA");
+        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], SKIP_SIGNATURE);
+        assert_eq!(contents[2]["parts"][0]["thoughtSignature"], "x");
+        // The turn signature goes on the first functionCall part when there
+        // is one (reference rule), never over an existing value.
+        assert_eq!(contents[2]["parts"][1]["thoughtSignature"], SKIP_SIGNATURE);
     }
 
     #[test]
@@ -399,11 +322,11 @@ mod tests {
             "",
             &modelcaps::profile("gemini-3.1-pro"),
         );
-        let tc = &p["extra_body"]["google"]["thinking_config"];
-        assert_eq!(tc["thinking_level"], "HIGH");
-        assert_eq!(tc["include_thoughts"], true);
+        let tc = &p["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc["thinkingLevel"], "HIGH");
+        assert_eq!(tc["includeThoughts"], true);
 
-        // forced=minimal on 3.1-pro (no minimal level) -> clamps down to LOW.
+        // forced=minimal on 3.1-pro (no minimal level) -> clamps up to LOW.
         let mut ir = ir_for("gemini-3.1-pro", json!({}));
         let p = build_request(
             &mut ir,
@@ -412,7 +335,7 @@ mod tests {
             &modelcaps::profile("gemini-3.1-pro"),
         );
         assert_eq!(
-            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            p["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "LOW"
         );
 
@@ -425,7 +348,7 @@ mod tests {
             &modelcaps::profile("gemini-4-argon"),
         );
         assert_eq!(
-            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            p["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "HIGH"
         );
         let mut ir = ir_for("gemini-4-neon", json!({}));
@@ -436,7 +359,7 @@ mod tests {
             &modelcaps::profile("gemini-4-neon"),
         );
         assert_eq!(
-            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            p["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "XHIGH"
         );
     }
@@ -451,10 +374,9 @@ mod tests {
             "",
             &modelcaps::profile("gemini-3.1-pro"),
         );
-        let tc = &p["extra_body"]["google"]["thinking_config"];
-        assert_eq!(tc["thinking_level"], "LOW");
-        assert_eq!(tc["include_thoughts"], false);
-        assert!(tc.get("thinkingLevel").is_none());
+        let tc = &p["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc["thinkingLevel"], "LOW");
+        assert_eq!(tc["includeThoughts"], false);
 
         // forced set -> override.
         let mut ir = ir_for(
@@ -468,7 +390,7 @@ mod tests {
             &modelcaps::profile("gemini-3.1-pro"),
         );
         assert_eq!(
-            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            p["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "HIGH"
         );
 
@@ -483,13 +405,13 @@ mod tests {
             &modelcaps::profile("gemini-4-argon"),
         );
         assert_eq!(
-            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            p["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "LOW"
         );
     }
 
     #[test]
-    fn response_format_and_seed_pass_through() {
+    fn structured_output_and_seed_pass_through() {
         let gc = json!({
             "seed": 42,
             "responseMimeType": "application/json",
@@ -502,23 +424,10 @@ mod tests {
             "",
             &modelcaps::profile("gemini-4-argon"),
         );
-        assert_eq!(p["seed"], 42);
-        assert_eq!(p["response_format"]["type"], "json_schema");
-        assert_eq!(
-            p["response_format"]["json_schema"]["schema"]["properties"]["user_name"]["type"],
-            "string"
-        );
-        let mut ir = ir_for(
-            "gemini-4-argon",
-            json!({ "responseMimeType": "application/json" }),
-        );
-        let p = build_request(
-            &mut ir,
-            PortKind::Oai,
-            "",
-            &modelcaps::profile("gemini-4-argon"),
-        );
-        assert_eq!(p["response_format"]["type"], "json_object");
+        let g = &p["generationConfig"];
+        assert_eq!(g["seed"], 42);
+        assert_eq!(g["responseMimeType"], "application/json");
+        assert_eq!(g["responseSchema"]["properties"]["user_name"]["type"], "string");
     }
 
     #[test]

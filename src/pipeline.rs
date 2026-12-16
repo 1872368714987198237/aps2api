@@ -612,7 +612,7 @@ pub async fn run_nonstream(
         message: e.message,
     })?;
     let model = ir.model.clone();
-    let mut bx = arm_bypass(ir.bypass, &mut body, &model);
+    let mut bx = arm_bypass(ir.bypass, &mut body, &model, false);
     let mut cancel_guard = CancelGuard::new(&model);
     let mut attempt: u32 = 0;
     let mut emitted = false;

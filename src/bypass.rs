@@ -465,7 +465,7 @@ fn longest_overlap(a: &[u8], b: &[u8], min_overlap: usize, window: usize) -> usi
 }
 
 /// `b` minus the part it repeats from the end of `a`.
-fn strip_overlap(a: &str, b: &'_ str) -> &'_ str {
+fn strip_overlap<'a>(a: &str, b: &'a str) -> &'a str {
     if a.is_empty() || b.is_empty() {
         return b;
     }
@@ -529,6 +529,121 @@ fn extract_content(args_json: &str) -> Option<String> {
         Ok(Value::String(s)) => repair_args(&s).or(Some(s)),
         Ok(v) => content_from_value(&v),
         Err(_) => repair_args(args_json),
+    }
+}
+
+
+/// Byte offset just past the opening quote of the `"<key>"` string value.
+/// A non-string value yields None (the whole-argument repair handles it at
+/// flush time). Values that merely contain the key as text are skipped.
+fn find_content_body(raw: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"");
+    let bytes = raw.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = raw[from..].find(&needle) {
+        let at = from + rel;
+        let mut i = at + needle.len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            return (i < bytes.len() && bytes[i] == b'"').then_some(i + 1);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+fn hex4(bytes: &[u8]) -> Option<u32> {
+    if bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(std::str::from_utf8(bytes).ok()?, 16).ok()
+    } else {
+        None
+    }
+}
+
+/// Decode the JSON escape sequence starting at `bytes[i] == b'\\'` into
+/// `out`. Returns the index just past the sequence, or None while it is
+/// incomplete (needs more bytes). Invalid sequences are kept verbatim.
+fn decode_escape(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    let e = *bytes.get(i + 1)?;
+    match e {
+        b'n' => {
+            out.push('\n');
+            Some(i + 2)
+        }
+        b't' => {
+            out.push('\t');
+            Some(i + 2)
+        }
+        b'r' => {
+            out.push('\r');
+            Some(i + 2)
+        }
+        b'b' => {
+            out.push('\u{8}');
+            Some(i + 2)
+        }
+        b'f' => {
+            out.push('\u{c}');
+            Some(i + 2)
+        }
+        b'"' | b'\\' | b'/' => {
+            out.push(e as char);
+            Some(i + 2)
+        }
+        b'u' => {
+            let hex = bytes.get(i + 2..i + 6)?;
+            let Some(cp) = hex4(hex) else {
+                out.push_str("\\u");
+                return Some(i + 2);
+            };
+            if !(0xD800..0xDC00).contains(&cp) {
+                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                return Some(i + 6);
+            }
+            // High surrogate: wait for the low half, or emit U+FFFD once it
+            // is clear that none follows.
+            match bytes.get(i + 6..i + 12) {
+                Some(rest) if rest[0] == b'\\' && rest[1] == b'u' => match hex4(&rest[2..6]) {
+                    Some(lo) if (0xDC00..0xE000).contains(&lo) => {
+                        let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                        Some(i + 12)
+                    }
+                    _ => {
+                        out.push('\u{FFFD}');
+                        Some(i + 6)
+                    }
+                },
+                Some(_) => {
+                    out.push('\u{FFFD}');
+                    Some(i + 6)
+                }
+                None => None,
+            }
+        }
+        other => {
+            out.push('\\');
+            out.push(other as char);
+            Some(i + 2)
+        }
     }
 }
 

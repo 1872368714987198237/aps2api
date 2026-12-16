@@ -792,7 +792,7 @@ mod tests {
     /// An upstream that never produces an event.
     fn silent_stream() -> EvStream {
         let (_tx, rx) = mpsc::channel::<Ev>(4);
-        EvStream::new(rx, tokio::spawn(std::future::pending::<()>))
+        EvStream::new(rx, tokio::spawn(std::future::pending::<()>()))
     }
 
     #[tokio::test]
@@ -822,7 +822,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_without_a_budget_only_watches_the_client() {
         let mut stream = silent_stream();
-        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(16);
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(16);
         // The client hangs up mid-wait: the wait ends as a disconnect, with
         // no heartbeat written (heartbeat mode is off).
         let watcher = tokio::spawn(async move {
@@ -843,7 +843,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let _ = upstream_tx.send(Ev::Finish("STOP")).await;
         });
-        let mut stream = EvStream::new(rx, tokio::spawn(std::future::pending::<()>));
+        let mut stream = EvStream::new(rx, tokio::spawn(std::future::pending::<()>()));
         let (tx, _rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(16);
         let outcome = wait_next_with_step(
             &mut stream,

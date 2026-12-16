@@ -299,7 +299,7 @@ mod dispatch_tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.contains("not in model.json"), "{body}");
         let (status, _) = req(
-            state,
+            state.clone(),
             "POST",
             "/v1beta/models/bypass-nope:generateContent",
             CHAT,
@@ -323,7 +323,7 @@ mod dispatch_tests {
         let (status, body) = req(state, "GET", "/v1beta/models/bypass-m1", "").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(r#""name":"models/m1""#), "{body}");
-        let (status, _) = req(state, "DELETE", "/v1beta/models/m1", "").await;
+        let (status, _) = req(state.clone(), "DELETE", "/v1beta/models/m1", "").await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     }
 

@@ -86,7 +86,7 @@ fn client_builder(cfg: &Config) -> Result<reqwest::ClientBuilder, String> {
 
 /// reqwest client for the express channel.
 pub fn build_express_client(cfg: &Config) -> Result<reqwest::Client, String> {
-    client_builder(cfg)
+    client_builder(cfg)?
         .build()
         .map_err(|e| format!("failed to build express client: {e}"))
 }
@@ -94,7 +94,7 @@ pub fn build_express_client(cfg: &Config) -> Result<reqwest::Client, String> {
 /// Dedicated reqwest client for remote image fetching (spec §9.3): redirects
 /// must be followed MANUALLY so every hop gets an SSRF recheck.
 pub fn build_image_client(cfg: &Config) -> Result<reqwest::Client, String> {
-    client_builder(cfg)
+    client_builder(cfg)?
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("failed to build image client: {e}"))

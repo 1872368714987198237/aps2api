@@ -377,7 +377,7 @@ pub fn extract_oai(chunk: &mut Value, out: &mut Vec<Ev>) {
                 out.push(Ev::Text(content));
             }
         }
-        if let Some(Value::Array(calls)) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
             for call in calls {
                 let name = call
                     .pointer("/function/name")

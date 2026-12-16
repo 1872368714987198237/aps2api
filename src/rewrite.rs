@@ -217,14 +217,13 @@ pub fn build_request(ir: &mut Ir, port: PortKind, forced_level: &str, profile: &
         }
     }
     if client.get("responseMimeType").and_then(Value::as_str) == Some("application/json") {
-        match client.get("responseSchema") {
-            Some(schema) => body.insert(
-                "response_format".into(),
-                json!({ "type": "json_schema", "json_schema": { "name": "response", "schema": schema } }),
-            ),
-            None => body.insert("response_format".into(), json!({ "type": "json_object" })),
-        }
+        let format = match client.get("responseSchema") {
+            Some(schema) => json!({ "type": "json_schema", "json_schema": { "name": "response", "schema": schema } }),
+            None => json!({ "type": "json_object" }),
+        };
+        body.insert("response_format".into(), format);
     }
+
 
     // ---- thinkingConfig matrix (§8.3) ----
     let mut thinking = match (

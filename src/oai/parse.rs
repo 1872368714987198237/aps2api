@@ -19,6 +19,7 @@ pub fn parse(body: &Value) -> Result<Ir, ApiError> {
         return Err(ApiError::bad_request("`model` is required"));
     }
 
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let mut ir = Ir::new(model, stream);
 
     let messages = body

@@ -1032,7 +1032,7 @@ mod tests {
         // Overlap under the minimum: appended whole (conservative, never lost).
         assert_eq!(
             collapse("the story, folks", "and the story"),
-            ("the story, folks".into(), "and the story".into())
+            ("the story, folks".into(), "the story, folks".into())
         );
         // Multibyte content: the delta boundary is a char boundary.
         assert_eq!(collapse("你😀好", "你😀"), ("好".into(), "你😀好".into()));

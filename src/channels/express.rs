@@ -1,7 +1,15 @@
-//! Express upstream channel (spec §5): native Gemini REST endpoint with an
-//! Express API key. No masquerade needed — this is the official surface.
+//! Express upstream channel (spec §5): Vertex AI in express mode, through
+//! the OpenAI-compatible endpoint only.
+//!
+//! `POST https://aiplatform.googleapis.com/v1/projects/{p}/locations/{l}/endpoints/openapi/chat/completions`
+//!
+//! Why this surface and not the native Gemini one: it is the only Vertex
+//! surface that streams function-call arguments incrementally
+//! (`extra_body.google.stream_function_call_arguments`), which the
+//! tool-call bypass needs to stream at all — the native `:streamGenerateContent`
+//! delivers a functionCall in one piece once the whole call is generated.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::channels::EvStream;
@@ -18,7 +26,7 @@ pub struct ExpressClient {
 }
 
 impl ExpressClient {
-    pub fn new(http: reqwest::Client, cfg: &ExpressConfig, api_key: &str) -> Self {
+    pub fn new(http: reqwest::Client, cfg: &ExpressConfig) -> Self {
         ExpressClient {
             http,
             project_id: cfg.project_id.trim().to_string(),
@@ -27,47 +35,43 @@ impl ExpressClient {
             } else {
                 cfg.location.trim().to_string()
             },
-            api_key: api_key.to_string(),
+            api_key: cfg.api_key.trim().to_string(),
         }
     }
 
-    /// `projects/{p}/locations/{l}/publishers/google/models/{model}` — the
-    /// location-pinned full path (spec trap 12: bare names 404 on routing).
-    fn model_path(&self, model: &str) -> String {
+    /// Location-pinned OpenAI-compatible endpoint (express-mode project path).
+    fn url(&self) -> String {
         format!(
-            "projects/{}/locations/{}/publishers/google/models/{}",
-            self.project_id, self.location, model
+            "https://aiplatform.googleapis.com/v1/projects/{}/locations/{}/endpoints/openapi/chat/completions",
+            self.project_id, self.location
         )
     }
 
-    fn url(&self, model: &str, stream: bool) -> String {
-        if stream {
-            format!(
-                "https://aiplatform.googleapis.com/v1/{}:streamGenerateContent?alt=sse",
-                self.model_path(model)
-            )
-        } else {
-            format!(
-                "https://aiplatform.googleapis.com/v1/{}:generateContent",
-                self.model_path(model)
-            )
-        }
-    }
-
+    /// One upstream attempt. `body` is the rewritten chat.completions request
+    /// as `rewrite::build_request` produced it; `model` and `stream` are set
+    /// here. Transport / HTTP-status failures surface as Err (retryable ones
+    /// before any client output allow the retry loop to run again);
+    /// in-stream failures arrive as `Ev::Error`.
     pub async fn start(
         &self,
-        payload: &Value,
+        mut body: Value,
         model: &str,
         stream: bool,
     ) -> Result<EvStream, UpstreamError> {
-        let url = self.url(model, stream);
-        log_outbound(payload);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("model".into(), json!(format!("google/{model}")));
+            obj.insert("stream".into(), json!(stream));
+        }
+        log_outbound(&body, stream);
         let mut req = self
             .http
-            .post(&url)
+            .post(self.url())
+            // Express API key in both accepted spellings: Bearer per the
+            // OpenAI-compatible endpoint docs, x-goog-api-key per the
+            // express-mode docs.
+            .header("authorization", format!("Bearer {}", self.api_key))
             .header("x-goog-api-key", &self.api_key)
-            .header("content-type", "application/json")
-            .json(payload);
+            .json(&body);
         if self.location == "global" {
             // Priority PayGo internal routing headers (spec §5.1).
             req = req
@@ -101,15 +105,22 @@ impl ExpressClient {
     }
 }
 
-/// DEBUG log of the outbound payload's rewritten knobs (contents excluded:
-/// they can carry large base64 images and user text).
-pub fn log_outbound(payload: &Value) {
+/// DEBUG log of the outbound request's rewritten knobs (contents excluded:
+/// they carry user text and large base64 images).
+fn log_outbound(body: &Value, stream: bool) {
+    let google = &body["extra_body"]["google"];
     tracing::debug!(
-        generation_config = %payload["generationConfig"],
-        safety_settings = ?payload["safetySettings"]
+        stream,
+        model = %body["model"],
+        thinking_config = %google["thinking_config"],
+        safety_settings = ?google["safety_settings"]
             .as_array()
-            .map(|a| a.iter().map(|s| s["category"].as_str().unwrap_or("?")).collect::<Vec<_>>()),
-        "outbound payload (post-rewrite)"
+            .map(|a| a
+                .iter()
+                .map(|s| s["category"].as_str().unwrap_or("?"))
+                .collect::<Vec<_>>()),
+        tools = body["tools"].as_array().map(Vec::len).unwrap_or(0),
+        "outbound request (post-rewrite)"
     );
 }
 
@@ -118,9 +129,7 @@ pub fn log_outbound(payload: &Value) {
 /// Classified by error TYPE, not by wording. `is_connect`/`is_timeout` miss a
 /// connection that dies mid-request (TLS reset, HTTP/2 GOAWAY, peer closed
 /// while the request was in flight): those arrive as a plain request-phase
-/// error whose message mentions neither, so the string match filed them as
-/// terminal `Invalid` and the retry never happened — the same class of bug the
-/// cookie channel hit on 2026-08-30. `is_request()` covers the whole
+/// error whose message mentions neither. `is_request()` covers the whole
 /// request-execution phase; builder errors (our own bad URL/JSON) are a
 /// different kind and stay deterministic.
 fn map_send_err(e: reqwest::Error) -> UpstreamError {
@@ -134,15 +143,15 @@ fn map_send_err(e: reqwest::Error) -> UpstreamError {
             kind: ErrorKind::Transport,
             status: None,
             message,
-            jar_refreshed_since_send: false,
         }
     } else {
         errs::classify_error(None, message)
     }
 }
 
-/// Upstream error body: `{"error":{"code":N,"message":"...","status":"..."}}`.
-/// Fall back to a truncated raw body when the shape does not match.
+/// Upstream error body: `{"error":{"code":N,"message":"...","status":"..."}}`
+/// (native Vertex shape) or `{"error":{"message":"...","type":"...","code":N}}`
+/// (OpenAI shape). Fall back to a truncated raw body when neither matches.
 pub fn error_message(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         if let Some(msg) = v
@@ -165,27 +174,30 @@ pub fn error_message(body: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn url_shape_and_priority_headers_condition() {
+    fn client(location: &str) -> ExpressClient {
         let cfg = ExpressConfig {
-            api_key: String::new(),
-            project_id: "proj".into(),
-            location: "global".into(),
+            api_key: " key ".into(),
+            project_id: " proj ".into(),
+            location: location.into(),
         };
-        let http = reqwest::Client::new();
-        let c = ExpressClient::new(http, &cfg, "key");
+        ExpressClient::new(reqwest::Client::new(), &cfg)
+    }
+
+    #[test]
+    fn url_is_the_location_pinned_openai_compatible_endpoint() {
         assert_eq!(
-            c.url("gemini-3.1-pro", false),
-            "https://aiplatform.googleapis.com/v1/projects/proj/locations/global/publishers/google/models/gemini-3.1-pro:generateContent"
+            client("global").url(),
+            "https://aiplatform.googleapis.com/v1/projects/proj/locations/global/endpoints/openapi/chat/completions"
         );
         assert_eq!(
-            c.url("gemini-3.1-pro", true),
-            "https://aiplatform.googleapis.com/v1/projects/proj/locations/global/publishers/google/models/gemini-3.1-pro:streamGenerateContent?alt=sse"
+            client("us-central1").url(),
+            "https://aiplatform.googleapis.com/v1/projects/proj/locations/us-central1/endpoints/openapi/chat/completions"
         );
-        assert_eq!(
-            c.model_path("m"),
-            "projects/proj/locations/global/publishers/google/models/m"
-        );
+        // Empty location falls back to global; credentials are trimmed.
+        let c = client("");
+        assert_eq!(c.location, "global");
+        assert_eq!(c.api_key, "key");
+        assert_eq!(c.project_id, "proj");
     }
 
     #[test]
@@ -195,6 +207,10 @@ mod tests {
                 r#"{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}"#
             ),
             "quota"
+        );
+        assert_eq!(
+            error_message(r#"{"error":{"message":"bad","type":"invalid_request_error","code":400}}"#),
+            "bad"
         );
         assert_eq!(error_message("not json"), "not json");
         assert_eq!(error_message(""), "(empty error body)");

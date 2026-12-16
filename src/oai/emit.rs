@@ -1,19 +1,15 @@
 //! OAI response emission (spec §9.4): internal events -> SSE chunks or a
-//! non-streaming chat.completion JSON. Prefill stitching (role chunk +
-//! prefill content, then the Deduper) happens here.
+//! non-streaming chat.completion JSON.
 
 use bytes::Bytes;
 use serde_json::{json, Value};
 
 use crate::ir::{Ev, UpstreamError};
-use crate::prefill::{strip_overlap, PrefillDeduper};
 
 fn map_finish_reason(reason: &str) -> &'static str {
     match reason {
         "MAX_TOKENS" => "length",
-        "SAFETY" | "PROHIBITED_CONTENT" | "RECITATION" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY" => {
-            "content_filter"
-        }
+        "SAFETY" => "content_filter",
         // STOP and absent reason both mean a normal stop.
         _ => "stop",
     }
@@ -50,20 +46,17 @@ pub struct OaiEmitter {
     created: i64,
     model: String,
     include_usage: bool,
-    prefill: String,
-    deduper: PrefillDeduper,
     sent_role: bool,
     saw_content: bool,
     finish_reason: Option<&'static str>,
     usage: Option<Value>,
-    blocked_seen: bool,
     // Non-streaming aggregation.
     content: String,
     reasoning: String,
 }
 
 impl OaiEmitter {
-    pub fn new(model: &str, include_usage: bool, prefill: &str, stream: bool) -> Self {
+    pub fn new(model: &str, include_usage: bool, stream: bool) -> Self {
         OaiEmitter {
             stream,
             id: format!(
@@ -74,13 +67,10 @@ impl OaiEmitter {
             created: chrono::Utc::now().timestamp(),
             model: model.to_string(),
             include_usage,
-            prefill: prefill.to_string(),
-            deduper: PrefillDeduper::new(prefill),
             sent_role: false,
             saw_content: false,
             finish_reason: None,
             usage: None,
-            blocked_seen: false,
             content: String::new(),
             reasoning: String::new(),
         }
@@ -107,17 +97,13 @@ impl OaiEmitter {
         Bytes::from(format!("data: {v}\n\n"))
     }
 
-    /// Ensure the leading role chunk (and the prefill content chunk) are out.
+    /// Ensure the leading role chunk is out.
     fn ensure_role(&mut self, out: &mut Vec<Bytes>) {
         if self.sent_role {
             return;
         }
         self.sent_role = true;
         out.push(self.chunk_bytes(&json!({ "role": "assistant" }), None));
-        if !self.prefill.is_empty() {
-            self.saw_content = true;
-            out.push(self.chunk_bytes(&json!({ "content": self.prefill }), None));
-        }
     }
 
     /// Stream mode: bytes to emit for one event.
@@ -130,11 +116,8 @@ impl OaiEmitter {
         match ev {
             Ev::Text(t) => {
                 self.ensure_role(&mut out);
-                let text = self.deduper.feed(t);
-                if !text.is_empty() {
-                    self.saw_content = true;
-                    out.push(self.chunk_bytes(&json!({ "content": text }), None));
-                }
+                self.saw_content = true;
+                out.push(self.chunk_bytes(&json!({ "content": t }), None));
             }
             Ev::Thought(t) => {
                 self.ensure_role(&mut out);
@@ -153,45 +136,27 @@ impl OaiEmitter {
                 self.finish_reason = Some(map_finish_reason(f));
             }
             Ev::Usage(u) => self.usage = Some(map_usage(u)),
-            Ev::Blocked(_) => {
-                // No OAI wire shape exists for promptFeedback: remember it so
-                // on_stream_end finishes with content_filter and the
-                // empty-response diagnosis names the interception (§13.4).
-                // The stream arm used to drop the flag entirely — a blocked
-                // stream finished "stop" with the generic diagnosis.
-                self.blocked_seen = true;
-            }
+            // Consumed by the pipeline's bypass extractor before they get here.
+            Ev::ToolCallDelta { .. } => {}
             Ev::Error(_) => unreachable!("errors routed through on_error"),
         }
         out
     }
 
-    /// Stream mode: flush the deduper, emit the finish chunk (+ usage tail),
-    /// and [DONE]. Also implements §13.4: an empty response gets a visible
-    /// diagnostic instead of a silent close.
+    /// Stream mode: emit the finish chunk (+ usage tail) and [DONE]. Also
+    /// implements §13.4: an empty response gets a visible diagnostic instead of
+    /// a silent close.
     pub fn on_stream_end(&mut self) -> Vec<Bytes> {
         let mut out = Vec::new();
-        let flushed = self.deduper.flush();
-        if !flushed.is_empty() {
-            self.saw_content = true;
-            out.push(self.chunk_bytes(&json!({ "content": flushed }), None));
-        }
         if !self.saw_content {
             // No text/image at all: surface a diagnostic (§13.4). The role
             // chunk goes first — an OAI stream whose only content chunk
-            // arrives without a preceding `delta.role` is off-protocol, and
-            // this is the one path that could emit content before ensure_role
-            // ever ran.
+            // arrives without a preceding `delta.role` is off-protocol.
             let note = self.empty_diagnosis();
             self.ensure_role(&mut out);
             out.push(self.chunk_bytes(&json!({ "content": note }), None));
         }
-        let finish = self.finish_reason.unwrap_or(if self.blocked_seen {
-            "content_filter"
-        } else {
-            "stop"
-        });
-        out.push(self.chunk_bytes(&json!({}), Some(finish)));
+        out.push(self.chunk_bytes(&json!({}), Some(self.finish_reason.unwrap_or("stop"))));
         if self.include_usage {
             let usage = self.usage.clone().unwrap_or_else(
                 || json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
@@ -211,26 +176,16 @@ impl OaiEmitter {
 
     /// Stream mode: terminal error -> error event + [DONE] (§14.3).
     pub fn on_error(&mut self, e: &UpstreamError) -> Vec<Bytes> {
-        let mut out = self.dedup_flush_pending();
-        out.push(Self::data_prefix(json!({
-            "error": {
-                "message": crate::errs::client_message(e),
-                "type": "upstream_error",
-                "code": e.status.unwrap_or(502),
-            }
-        })));
-        out.push(Bytes::from_static(b"data: [DONE]\n\n"));
-        out
-    }
-
-    fn dedup_flush_pending(&mut self) -> Vec<Bytes> {
-        let mut out = Vec::new();
-        let flushed = self.deduper.flush();
-        if !flushed.is_empty() {
-            self.saw_content = true;
-            out.push(self.chunk_bytes(&json!({ "content": flushed }), None));
-        }
-        out
+        vec![
+            Self::data_prefix(json!({
+                "error": {
+                    "message": crate::errs::client_message(e),
+                    "type": "upstream_error",
+                    "code": e.status.unwrap_or(502),
+                }
+            })),
+            Bytes::from_static(b"data: [DONE]\n\n"),
+        ]
     }
 
     fn aggregate(&mut self, ev: &Ev) {
@@ -247,16 +202,12 @@ impl OaiEmitter {
             }
             Ev::Finish(f) => self.finish_reason = Some(map_finish_reason(f)),
             Ev::Usage(u) => self.usage = Some(map_usage(u)),
-            Ev::Blocked(_) => self.blocked_seen = true,
+            Ev::ToolCallDelta { .. } => {}
             Ev::Error(_) => {}
         }
     }
 
     fn empty_diagnosis(&self) -> String {
-        if self.blocked_seen {
-            return "\n\n[aps2api] 上游拦截了本次回复(promptFeedback.blockReason),没有正文输出。"
-                .to_string();
-        }
         match self.finish_reason {
             Some(f) => format!("\n\n[aps2api] 上游结束但未输出正文(finishReason={f})。"),
             None => {
@@ -265,32 +216,19 @@ impl OaiEmitter {
         }
     }
 
-    /// Non-streaming: final chat.completion JSON (spec §9.4) with prefill
-    /// stitched back (final = prefill + deduped continuation, spec §11.3) and
-    /// a §13.4 diagnostic when empty.
+    /// Non-streaming: final chat.completion JSON (spec §9.4) with a §13.4
+    /// diagnostic when empty.
     pub fn take_result(&mut self) -> Value {
-        // Prefill always leads the body; the continuation has the prefill's
-        // overlap removed. When the model restated the whole prefill,
-        // strip_overlap cuts it back to just the remainder.
-        let mut content = format!(
-            "{}{}",
-            self.prefill,
-            strip_overlap(&self.prefill, &self.content)
-        );
+        let mut content = std::mem::take(&mut self.content);
         if content.is_empty() && self.reasoning.is_empty() {
             content = self.empty_diagnosis();
-        } else if content.is_empty() && !self.reasoning.is_empty() {
-            // Thought only: keep it as reasoning_content, body stays empty.
         }
+        // Thought only: keep it as reasoning_content, body stays empty.
         let mut message = json!({ "role": "assistant", "content": content });
         if !self.reasoning.is_empty() {
             message["reasoning_content"] = json!(self.reasoning);
         }
-        let finish = self.finish_reason.unwrap_or(if self.blocked_seen {
-            "content_filter"
-        } else {
-            "stop"
-        });
+        let finish = self.finish_reason.unwrap_or("stop");
         let usage = self.usage.clone().unwrap_or_else(
             || json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
         );
@@ -314,23 +252,22 @@ mod tests {
         assert_eq!(map_finish_reason("STOP"), "stop");
         assert_eq!(map_finish_reason("MAX_TOKENS"), "length");
         assert_eq!(map_finish_reason("SAFETY"), "content_filter");
-        assert_eq!(map_finish_reason("RECITATION"), "content_filter");
         assert_eq!(map_finish_reason(""), "stop");
     }
 
     #[test]
     fn streaming_role_then_text_then_done() {
-        let mut em = OaiEmitter::new("gemini-3.1-pro", false, "", true);
+        let mut em = OaiEmitter::new("gemini-4-argon", false, true);
         let out = em.on_event(&Ev::Text("hello".into()));
         assert_eq!(out.len(), 2); // role chunk + content chunk
         let s = String::from_utf8_lossy(&out[0]);
         assert!(s.starts_with("data: "));
         assert!(s.contains(r#""role":"assistant""#));
-        assert!(s.contains(r#""model":"gemini-3.1-pro""#));
+        assert!(s.contains(r#""model":"gemini-4-argon""#));
         let s2 = String::from_utf8_lossy(&out[1]);
         assert!(s2.contains(r#""content":"hello""#));
 
-        let _ = em.on_event(&Ev::Finish("STOP".into()));
+        let _ = em.on_event(&Ev::Finish("STOP"));
         let end = em.on_stream_end();
         let joined = end
             .iter()
@@ -341,26 +278,12 @@ mod tests {
     }
 
     #[test]
-    fn prefill_content_replayed_and_dedup_cuts_restatement() {
-        let mut em = OaiEmitter::new("m", false, "Once upon", true);
-        let out = em.on_event(&Ev::Text("Once upon a time".into()));
-        // role chunk, prefill content chunk, then deduper resolve
-        let joined = out
-            .iter()
-            .map(|b| String::from_utf8_lossy(b).to_string())
-            .collect::<String>();
-        assert!(joined.contains(r#""content":"Once upon""#));
-        assert!(joined.contains("a time"));
-        assert!(!joined.contains("Once upon a timeOnce"));
-    }
-
-    #[test]
     fn include_usage_adds_tail() {
-        let mut em = OaiEmitter::new("m", true, "", true);
+        let mut em = OaiEmitter::new("m", true, true);
         let _ = em.on_event(&Ev::Usage(
             json!({"promptTokenCount": 5, "candidatesTokenCount": 7, "totalTokenCount": 12}),
         ));
-        let _ = em.on_event(&Ev::Finish("STOP".into()));
+        let _ = em.on_event(&Ev::Finish("STOP"));
         let end = em.on_stream_end();
         let joined = end
             .iter()
@@ -372,10 +295,10 @@ mod tests {
 
     #[test]
     fn nonstream_aggregates_reasoning_and_usage() {
-        let mut em = OaiEmitter::new("m", false, "", false);
+        let mut em = OaiEmitter::new("m", false, false);
         em.on_event(&Ev::Thought("thinking".into()));
         em.on_event(&Ev::Text("answer".into()));
-        em.on_event(&Ev::Finish("MAX_TOKENS".into()));
+        em.on_event(&Ev::Finish("MAX_TOKENS"));
         em.on_event(&Ev::Usage(
             json!({"promptTokenCount": 1, "candidatesTokenCount": 2, "totalTokenCount": 3}),
         ));
@@ -387,52 +310,30 @@ mod tests {
     }
 
     #[test]
-    fn nonstream_prefill_is_stitched_before_continuation() {
-        let mut em = OaiEmitter::new("m", false, "The capital of France is", false);
-        em.on_event(&Ev::Text(" Paris.".into()));
-        let v = em.take_result();
-        assert_eq!(
-            v["choices"][0]["message"]["content"],
-            "The capital of France is Paris."
-        );
-    }
-
-    #[test]
-    fn nonstream_full_restatement_keeps_single_prefill() {
-        let mut em = OaiEmitter::new("m", false, "The capital of France is", false);
-        // Model restated the whole prefill plus its continuation.
-        em.on_event(&Ev::Text("The capital of France is Paris.".into()));
-        let v = em.take_result();
-        assert_eq!(
-            v["choices"][0]["message"]["content"],
-            "The capital of France is Paris."
-        );
-    }
-
-    #[test]
-    fn stream_blocked_finishes_content_filter_with_interception_note() {
-        // Regression (2026-08-31): the stream-mode Ev::Blocked arm dropped the
-        // flag — the finish chunk said "stop" and the §13.4 diagnosis took
-        // the generic branch instead of naming the interception.
-        let mut em = OaiEmitter::new("m", false, "", true);
-        let _ = em.on_event(&Ev::Blocked("SAFETY".into()));
+    fn stream_empty_response_gets_a_diagnosis_after_the_role_chunk() {
+        let mut em = OaiEmitter::new("m", false, true);
+        let _ = em.on_event(&Ev::Finish("MAX_TOKENS"));
         let end = em.on_stream_end();
+        let first = String::from_utf8_lossy(&end[0]).to_string();
+        assert!(first.contains(r#""role":"assistant""#), "{first}");
+        let second = String::from_utf8_lossy(&end[1]).to_string();
+        assert!(second.contains("finishReason=MAX_TOKENS"), "{second}");
+        assert!(second.contains("上游结束但未输出正文"), "{second}");
         let joined = end
             .iter()
             .map(|b| String::from_utf8_lossy(b).to_string())
             .collect::<String>();
-        assert!(
-            joined.contains(r#""finish_reason":"content_filter""#),
-            "{joined}"
-        );
-        assert!(joined.contains("拦截"), "{joined}");
-        // The diagnosis is content, so it must follow a role chunk: this is
-        // the only path where nothing else triggered ensure_role.
-        let first = String::from_utf8_lossy(&end[0]).to_string();
-        assert!(
-            first.contains(r#""role":"assistant""#),
-            "the note must not be the first delta: {first}"
-        );
+        assert!(joined.contains(r#""finish_reason":"length""#), "{joined}");
+    }
+
+    #[test]
+    fn nonstream_empty_response_gets_the_generic_diagnosis() {
+        let mut em = OaiEmitter::new("m", false, false);
+        let v = em.take_result();
+        assert!(v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("未输出任何正文"));
     }
 
     #[test]
@@ -463,12 +364,11 @@ mod tests {
 
     #[test]
     fn error_tail_has_message_and_done() {
-        let mut em = OaiEmitter::new("m", false, "", true);
+        let mut em = OaiEmitter::new("m", false, true);
         let e = UpstreamError {
             kind: crate::ir::ErrorKind::RateLimit,
             status: Some(429),
             message: "quota".into(),
-            jar_refreshed_since_send: false,
         };
         let out = em.on_error(&e);
         let joined = out

@@ -21,26 +21,12 @@ pub struct Config {
     /// Commented out / absent = direct connection (a first-class mode).
     #[serde(default)]
     pub socks5: Option<String>,
-    /// First hop of the chained egress (spec §2.2): a local SOCKS5 port,
-    /// e.g. the VPN client's `127.0.0.1:7890`. With this set, outbound
-    /// traffic goes transit → `socks5` (the authenticated remote exit) via
-    /// the in-process loopback bridge — loopback never enters a TUN-mode
-    /// VPN, so the egress chain survives the device's VPN being on.
-    /// Requires `socks5` to be set.
-    #[serde(default)]
-    pub socks5_transit: Option<String>,
     #[serde(default)]
     pub express: ExpressConfig,
-    #[serde(default)]
-    pub cookie: CookieConfig,
-    /// Forced thinking level: minimal | low | medium | high, empty = not forced.
+    /// Forced thinking level: minimal | low | medium | high | xhigh, empty =
+    /// the model family's default.
     #[serde(default)]
     pub thinking_level: String,
-    /// Bypass (fake streaming) switch: when true, the
-    /// `fake-streaming/express/<model>` aliases are listed and served
-    /// (spec §9.5). Default false.
-    #[serde(default)]
-    pub bypass: bool,
     #[serde(default)]
     pub retry: RetryConfig,
 }
@@ -57,38 +43,6 @@ pub struct ExpressConfig {
 
 fn default_location() -> String {
     "global".to_string()
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CookieConfig {
-    #[serde(default)]
-    pub cookie: String,
-    #[serde(default)]
-    pub project_id: String,
-    #[serde(default)]
-    pub experiment_flags: String,
-    /// Cookie auto-refresh switch (spec §7.4): harvest Set-Cookie rewrites
-    /// into the runtime jar + persist to cookie.jar.yaml + one self-heal
-    /// retry on AUTH failures. Default true (opt-out).
-    #[serde(default = "default_true")]
-    pub auto_refresh: bool,
-}
-
-impl Default for CookieConfig {
-    fn default() -> Self {
-        // Keep the derive-equivalent struct default in sync with the serde
-        // default (auto_refresh on) so both construction paths agree.
-        CookieConfig {
-            cookie: String::new(),
-            project_id: String::new(),
-            experiment_flags: String::new(),
-            auto_refresh: true,
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -130,18 +84,19 @@ fn default_retry_interval() -> u64 {
 pub struct ModelFile {
     #[serde(default)]
     pub models: Vec<String>,
+    /// Optional client-name → listed-name rewrite applied before routing
+    /// (router.rs).
     #[serde(default)]
     pub alias_map: HashMap<String, String>,
 }
 
+/// Legal `thinking_level` words, after `normalize_effort_word`.
+const THINKING_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+
 impl Config {
-    /// A channel is enabled iff its credential fields are filled in (spec §2.2).
+    /// The express channel is configured iff its API key is filled in.
     pub fn express_enabled(&self) -> bool {
         !self.express.api_key.trim().is_empty()
-    }
-
-    pub fn cookie_enabled(&self) -> bool {
-        !self.cookie.cookie.trim().is_empty()
     }
 
     fn validate(&mut self) -> Result<(), String> {
@@ -159,40 +114,27 @@ impl Config {
                 ));
             }
         }
-        if let Some(url) = &self.socks5_transit {
-            if self.socks5.is_none() {
+        if !self.express_enabled() {
+            return Err(
+                "express channel is not configured: fill in `express.api_key` in config.yaml"
+                    .to_string(),
+            );
+        }
+        if self.express.project_id.trim().is_empty() {
+            return Err("express channel is enabled but `express.project_id` is empty".to_string());
+        }
+        if self.express.location.trim().is_empty() {
+            self.express.location = "global".to_string();
+        }
+        if !self.thinking_level.is_empty() {
+            let level = crate::rewrite::normalize_level_word(&self.thinking_level);
+            if !THINKING_LEVELS.contains(&level.as_str()) {
                 return Err(
-                    "`socks5_transit` requires `socks5`: the transit is the first hop, `socks5` \
-                     is the egress the chain ends at"
+                    "`thinking_level` must be one of minimal | low | medium | high | xhigh (or empty)"
                         .to_string(),
                 );
             }
-            let lower = url.to_lowercase();
-            if !(lower.starts_with("socks5://") || lower.starts_with("socks5h://")) {
-                return Err(format!(
-                    "`socks5_transit` must start with socks5:// or socks5h:// (got {url:?})"
-                ));
-            }
-        }
-        if self.express_enabled() && self.express.project_id.trim().is_empty() {
-            return Err("express channel is enabled but `express.project_id` is empty".to_string());
-        }
-        if self.cookie_enabled() && self.cookie.project_id.trim().is_empty() {
-            return Err("cookie channel is enabled but `cookie.project_id` is empty".to_string());
-        }
-        if self.express_enabled() && self.express.location.trim().is_empty() {
-            self.express.location = "global".to_string();
-        }
-        if !self.thinking_level.is_empty()
-            && !matches!(
-                self.thinking_level.as_str(),
-                "minimal" | "low" | "medium" | "high"
-            )
-        {
-            return Err(
-                "`thinking_level` must be one of minimal | low | medium | high (or empty)"
-                    .to_string(),
-            );
+            self.thinking_level = level;
         }
         match self.retry.strategy.as_str() {
             "fixed" | "backoff" => {}
@@ -202,14 +144,7 @@ impl Config {
                 ))
             }
         }
-        if self.cookie_enabled() || self.express_enabled() {
-            return Ok(());
-        }
-        Err(
-            "no upstream channel is enabled: fill in `express.api_key` (+ project_id) \
-             or `cookie.cookie` (+ project_id) in config.yaml"
-                .to_string(),
-        )
+        Ok(())
     }
 }
 
@@ -261,4 +196,72 @@ pub fn load_models() -> ModelFile {
 fn fatal(msg: &str) -> ! {
     eprintln!("aps2api: {msg}");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid() -> Config {
+        Config {
+            api_key: "k".into(),
+            port: 8080,
+            socks5: None,
+            express: ExpressConfig {
+                api_key: "AQ.key".into(),
+                project_id: "proj".into(),
+                location: "global".into(),
+            },
+            thinking_level: String::new(),
+            retry: RetryConfig::default(),
+        }
+    }
+
+    #[test]
+    fn valid_config_passes_and_normalizes_xhigh() {
+        let mut cfg = valid();
+        cfg.thinking_level = "x-high".into();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.thinking_level, "xhigh");
+        assert!(cfg.express_enabled());
+    }
+
+    #[test]
+    fn express_is_mandatory() {
+        let mut cfg = valid();
+        cfg.express.api_key = "  ".into();
+        let e = cfg.validate().unwrap_err();
+        assert!(e.contains("express.api_key"), "{e}");
+        let mut cfg = valid();
+        cfg.express.project_id = String::new();
+        let e = cfg.validate().unwrap_err();
+        assert!(e.contains("project_id"), "{e}");
+    }
+
+    #[test]
+    fn thinking_level_words_are_checked() {
+        let mut cfg = valid();
+        cfg.thinking_level = "ultra".into();
+        assert!(cfg.validate().unwrap_err().contains("thinking_level"));
+        let mut cfg = valid();
+        cfg.thinking_level = "xhigh".into();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn socks5_scheme_is_enforced() {
+        let mut cfg = valid();
+        cfg.socks5 = Some("http://h:1".into());
+        assert!(cfg.validate().unwrap_err().contains("socks5"));
+        cfg.socks5 = Some("socks5h://h:1".into());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn defaults() {
+        let r = RetryConfig::default();
+        assert_eq!((r.max, r.strategy.as_str(), r.interval), (3, "backoff", 2));
+        let e = ExpressConfig::default();
+        assert_eq!(e.location, "global");
+    }
 }

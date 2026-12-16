@@ -219,6 +219,28 @@ pub fn image_budget() -> usize {
     MAX_TOTAL_IMAGE_BYTES
 }
 
+/// Resolve every `remoteFetch` placeholder of one request, in place. The size
+/// budget is REQUEST-wide: it spans every turn, so a long conversation cannot
+/// inline one cap's worth of images per turn (spec §9.3). `proxied` = a socks5
+/// proxy is configured for outbound traffic (skips the private-IP check).
+pub async fn fetch_remote_parts(
+    client: &reqwest::Client,
+    proxied: bool,
+    contents: &mut [Value],
+) {
+    let fetch = |url: String| {
+        let client = client.clone();
+        async move { fetch_remote_image(&client, proxied, &url).await }
+    };
+    let mut budget = image_budget();
+    for turn in contents.iter_mut() {
+        let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        resolve_remote_parts(parts, &fetch, &mut budget).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

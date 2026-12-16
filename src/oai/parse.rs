@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::ir::{split_model_name, ApiError, Ir};
+use crate::ir::{ApiError, Ir};
 
 pub fn parse(body: &Value) -> Result<Ir, ApiError> {
     let model = body
@@ -19,11 +19,7 @@ pub fn parse(body: &Value) -> Result<Ir, ApiError> {
         return Err(ApiError::bad_request("`model` is required"));
     }
 
-    let (name, forced, bypass) = split_model_name(&model);
-    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let mut ir = Ir::new(name, stream);
-    ir.forced_channel = forced;
-    ir.bypass = bypass;
+    let mut ir = Ir::new(model, stream);
 
     let messages = body
         .get("messages")
@@ -339,17 +335,6 @@ mod tests {
     fn missing_model_is_400() {
         let err = parse(&json!({ "messages": [{ "role": "user", "content": "x" }] })).unwrap_err();
         assert_eq!(err.status, 400);
-    }
-
-    #[test]
-    fn channel_prefix_split() {
-        let body = json!({
-            "model": "cookie/gemini-3.1-pro",
-            "messages": [{ "role": "user", "content": "hi" }]
-        });
-        let ir = parse(&body).unwrap();
-        assert_eq!(ir.model, "gemini-3.1-pro");
-        assert_eq!(ir.forced_channel, Some(crate::ir::Channel::Cookie));
     }
 
     #[test]

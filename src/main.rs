@@ -1,4 +1,4 @@
-//! aps2api — Vertex Gemini 2api proxy (express + cookie dual upstream).
+//! aps2api — Vertex Gemini (express mode) 2api proxy.
 //!
 //! Boot (spec §1.3/M0): load config.yaml + model.json from the binary's own
 //! directory (fallback: CWD for `cargo run` dev) → build outbound clients →
@@ -6,9 +6,9 @@
 
 mod app;
 mod auth;
+mod bypass;
 mod channels;
 mod config;
-mod cookiejar;
 mod errs;
 mod gemini_port;
 mod httpx;
@@ -17,12 +17,9 @@ mod ir;
 mod modelcaps;
 mod oai;
 mod pipeline;
-mod prefill;
-mod proxybridge;
 mod retry;
 mod rewrite;
-mod sapisid;
-mod streamscan;
+mod router;
 
 use std::time::Instant;
 
@@ -67,10 +64,8 @@ async fn main() {
     let models = config::load_models();
     tracing::info!(
         port = cfg.port,
-        express = cfg.express_enabled(),
-        cookie = cfg.cookie_enabled(),
         proxy = cfg.socks5.is_some(),
-        transit = cfg.socks5_transit.is_some(),
+        models = models.models.len(),
         "config loaded"
     );
 
@@ -80,21 +75,11 @@ async fn main() {
         std::process::exit(1);
     });
 
-    // Advisory socks5 reachability probe (spec §2.2): runs concurrently so a
-    // slow/unreachable entry never delays the listener; failures surface as
-    // a boot-time WARN naming the three usual causes.
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            state.probe_outbound().await;
-        });
-    }
-
     let protected = Router::new()
         .route("/v1/models", get(oai::list_models))
         .route("/v1/chat/completions", post(oai::chat_completions))
-        // Model names may contain '/' prefixes and ':operation' suffixes —
-        // dispatched manually inside (spec §10.1).
+        // The model segment may carry a routing prefix and a ':operation'
+        // suffix — dispatched manually inside (spec §10.1).
         .route("/v1beta/{*rest}", any(gemini_port::dispatch))
         .layer(middleware::from_fn_with_state(
             state.clone(),

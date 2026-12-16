@@ -1,29 +1,26 @@
-//! Execution pipeline (spec §12/§13): the shared retry loop driving one
-//! upstream client, feeding events to a port emitter.
+//! Execution pipeline (spec §12/§13): the retry loop driving the express
+//! upstream, feeding events to a port emitter.
 //!
 //! Red lines implemented here:
 //! - once ANY content byte was emitted to the client, never retry again;
 //!   SSE heartbeat comment lines do not count (§12.3);
-//! - first-response budget: 30s to the first semantic event, lifted forever
-//!   after it arrives (§5.4);
+//! - first-response budget: 30s to the first semantic event on a stream
+//!   (300s on the paths whose upstream is silent until the whole answer
+//!   exists), lifted forever after it arrives (§5.4);
 //! - client disconnect aborts retries and upstream reads (mpsc send failure).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::channels::UpstreamClient;
+use crate::bypass::{self, Extractor, Plan};
+use crate::channels::{EvStream, ExpressClient};
 use crate::config::Config;
-use crate::ir::{ApiError, Channel, ErrorKind, Ev, UpstreamError};
+use crate::ir::{ApiError, ErrorKind, Ev, Ir, UpstreamError};
 use crate::retry;
-
-/// Total byte cap on the events aggregated by one bypass run (text + image
-/// base64 payload sizes). A runaway upstream must not grow the aggregation
-/// without bound (same class of guard as the 64MB pump buffers).
-const MAX_BYPASS_EVENTS_BYTES: usize = 64 * 1024 * 1024;
 
 /// What the port layer plugs into the pipeline. Streaming methods produce
 /// wire bytes; the aggregation methods build the non-streaming result.
@@ -40,8 +37,7 @@ pub trait PortEmitter: Send {
 
 pub struct Ctx {
     pub config: Arc<Config>,
-    pub express: Option<UpstreamClient>,
-    pub cookie: Option<UpstreamClient>,
+    pub express: Option<ExpressClient>,
     /// Dedicated reqwest client for remote image fetching (redirects off).
     /// Always present (built unconditionally in AppState::build) — a plain
     /// field keeps the port handlers panic-free.
@@ -69,45 +65,29 @@ impl futures_util::Stream for ReceiverStream {
 }
 
 impl Ctx {
-    pub fn client(&self, channel: Channel) -> Result<&UpstreamClient, ApiError> {
-        let want = match channel {
-            Channel::Express => self.express.as_ref(),
-            Channel::Cookie => self.cookie.as_ref(),
-        };
-        want.ok_or_else(|| {
-            ApiError::bad_request(format!(
-                "model routes to the {} channel but its credentials are not configured in config.yaml",
-                match channel {
-                    Channel::Express => "express",
-                    Channel::Cookie => "cookie",
-                }
-            ))
+    fn client(&self) -> Result<&ExpressClient, ApiError> {
+        self.express.as_ref().ok_or_else(|| {
+            ApiError::bad_request(
+                "express channel is not configured: fill in `express.api_key` in config.yaml",
+            )
         })
     }
 }
 
 async fn backoff_sleep(cfg: &Config, attempt: u32) {
     tokio::time::sleep(std::time::Duration::from_secs(retry::retry_delay(
-        &cfg.retry, attempt,
+        &cfg.retry,
+        attempt,
     )))
     .await;
-}
-
-/// Log tag for the channel (the enum has no Display impl).
-fn channel_name(channel: Channel) -> &'static str {
-    match channel {
-        Channel::Express => "express",
-        Channel::Cookie => "cookie",
-    }
 }
 
 /// Retry visibility (owner request 2026-08-30): every retry decision must be
 /// plainly visible in the log — which retry of how many, the backoff delay
 /// about to run, and why. Without this a silent retry loop is impossible to
 /// distinguish from a hung upstream.
-fn log_retry(channel: Channel, model: &str, retry_no: u32, max: u32, delay_secs: u64, error: &str) {
+fn log_retry(model: &str, retry_no: u32, max: u32, delay_secs: u64, error: &str) {
     tracing::warn!(
-        channel = channel_name(channel),
         model = %model,
         retry = retry_no,
         max = max,
@@ -119,14 +99,7 @@ fn log_retry(channel: Channel, model: &str, retry_no: u32, max: u32, delay_secs:
 /// Terminal upstream failure about to reach the client (no retry possible or
 /// budget gone). `emitted` distinguishes the never-retry-after-output red
 /// line (§12.3) from an exhausted budget.
-fn log_give_up(
-    channel: Channel,
-    model: &str,
-    retries_used: u32,
-    max: u32,
-    emitted: bool,
-    e: &UpstreamError,
-) {
+fn log_give_up(model: &str, retries_used: u32, max: u32, emitted: bool, e: &UpstreamError) {
     let why = if !e.retryable() {
         "non-retryable"
     } else if emitted {
@@ -135,7 +108,6 @@ fn log_give_up(
         "retry budget exhausted"
     };
     tracing::error!(
-        channel = channel_name(channel),
         model = %model,
         retries_used = retries_used,
         max = max,
@@ -146,7 +118,7 @@ fn log_give_up(
 
 /// Seconds at two-decimal precision for summary fields — a raw f64 printout
 /// of a Duration trails garbage digits (13.6123456789 s) that read as noise.
-fn secs_f64(d: std::time::Duration) -> f64 {
+fn secs_f64(d: Duration) -> f64 {
     (d.as_secs_f64() * 100.0).round() / 100.0
 }
 
@@ -159,9 +131,8 @@ type WireTx = mpsc::Sender<Result<Bytes, std::convert::Infallible>>;
 /// the log and must be followed by an immediate `return` from the pump: that
 /// drops the `EvStream`, which aborts its reader task, which drops the
 /// upstream response and resets the stream.
-fn log_disconnect(channel: Channel, model: &str) {
+fn log_disconnect(model: &str) {
     tracing::info!(
-        channel = channel_name(channel),
         model = %model,
         "client disconnected; aborting the upstream request and any pending retries"
     );
@@ -194,15 +165,13 @@ where
 /// correct but invisible, and spec §16.2 requires the disconnect to be
 /// visible in the log — so the guard reports it from `Drop`.
 struct CancelGuard {
-    channel: Channel,
     model: String,
     completed: bool,
 }
 
 impl CancelGuard {
-    fn new(channel: Channel, model: &str) -> Self {
+    fn new(model: &str) -> Self {
         CancelGuard {
-            channel,
             model: model.to_string(),
             completed: false,
         }
@@ -216,7 +185,7 @@ impl CancelGuard {
 impl Drop for CancelGuard {
     fn drop(&mut self) {
         if !self.completed {
-            log_disconnect(self.channel, &self.model);
+            log_disconnect(&self.model);
         }
     }
 }
@@ -231,11 +200,10 @@ async fn send_all(tx: &WireTx, chunks: Vec<Bytes>) -> bool {
     true
 }
 
-/// Output token count from a `usageMetadata` object: candidatesTokenCount
+/// Output token count from a usageMetadata object: candidatesTokenCount
 /// plus thoughtsTokenCount when present — thought text is part of the
 /// streamed output, so both count toward generation speed. None when the
-/// upstream reports no usable counts (the cookie channel never does, §7.2;
-/// the summary then logs without tokens/tps instead of a fake 0).
+/// upstream reports no usable counts.
 fn usage_output_tokens(usage: &Value) -> Option<u64> {
     match (
         usage.get("candidatesTokenCount").and_then(Value::as_u64),
@@ -248,47 +216,120 @@ fn usage_output_tokens(usage: &Value) -> Option<u64> {
     }
 }
 
-/// (ascii, non-ascii) char counts of one text event — the raw material for
-/// est_tokens. Counted in the event loop, before prefill dedup, so it measures
-/// what the upstream actually generated (the same population real usage
-/// counts).
-fn ascii_split(text: &str) -> (u64, u64) {
-    let mut ascii = 0u64;
-    let mut other = 0u64;
-    for c in text.chars() {
-        if c.is_ascii() {
-            ascii += 1;
-        } else {
-            other += 1;
-        }
-    }
-    (ascii, other)
+/// Why waiting for the next upstream event ended without one.
+enum WaitFail {
+    Disconnected,
+    Budget,
 }
 
-/// Ballpark output-token estimate for the stream summary when the upstream
-/// reports no usage (the cookie channel never does, §7.2): ~4 ASCII chars make
-/// a token, ~1 non-ASCII char (CJK and friends) makes one. The summary logs it
-/// as tokens_est/tps_est so it can never be mistaken for a real usage count.
-fn est_tokens(ascii: u64, other: u64) -> u64 {
-    ascii / 4 + other
+/// Wait for the next upstream event. With `heartbeat` (bypass streams) a
+/// `: keep-alive` comment goes out every step of silence — the upstream may
+/// not produce a byte for the whole generation — and the wait gives up once
+/// `budget` of total silence has passed (`None` = unbounded, mid-stream).
+async fn wait_next(
+    stream: &mut EvStream,
+    tx: &WireTx,
+    heartbeat: bool,
+    budget: Option<Duration>,
+) -> Result<Option<Ev>, WaitFail> {
+    let step = if heartbeat {
+        retry::HEARTBEAT_EVERY
+    } else {
+        budget.unwrap_or(retry::HEARTBEAT_EVERY)
+    };
+    wait_next_with_step(stream, tx, heartbeat, budget, step).await
+}
+
+async fn wait_next_with_step(
+    stream: &mut EvStream,
+    tx: &WireTx,
+    heartbeat: bool,
+    budget: Option<Duration>,
+    step: Duration,
+) -> Result<Option<Ev>, WaitFail> {
+    let mut waited = Duration::ZERO;
+    loop {
+        let tick = tokio::time::timeout(step, stream.next());
+        let Some(polled) = unless_disconnected(tx, tick).await else {
+            return Err(WaitFail::Disconnected);
+        };
+        match polled {
+            Ok(v) => return Ok(v),
+            Err(_) => {
+                waited += step;
+                if budget.is_some_and(|b| waited >= b) {
+                    return Err(WaitFail::Budget);
+                }
+                if heartbeat
+                    && tx
+                        .send(Ok(Bytes::from_static(retry::HEARTBEAT)))
+                        .await
+                        .is_err()
+                {
+                    return Err(WaitFail::Disconnected);
+                }
+            }
+        }
+    }
+}
+
+/// Arm the tool-call bypass on a rewritten request body: the transport tool
+/// and its control instruction go into the body, and the extractor that turns
+/// the tool's argument stream back into text comes back for the event loop.
+fn arm_bypass(bypass: bool, body: &mut Value, model: &str) -> Option<Extractor> {
+    if !bypass {
+        return None;
+    }
+    let plan = Plan::new();
+    plan.apply(body);
+    tracing::info!(model = %model, tool = %plan.tool(), "tool-call bypass armed");
+    Some(Extractor::new(&plan))
+}
+
+/// Route one upstream event: through the bypass extractor when armed, else
+/// verbatim (an unexpected function call is dropped — no tool was declared).
+fn route_event(ev: Ev, bx: Option<&mut Extractor>) -> Vec<Ev> {
+    match bx {
+        Some(x) => bypass::adapt(ev, x),
+        None => match ev {
+            Ev::ToolCallDelta { name, .. } => {
+                tracing::warn!(tool = %name, "dropping a function call: no tools were declared");
+                Vec::new()
+            }
+            other => vec![other],
+        },
+    }
+}
+
+/// End of stream on the bypass path: hand out the held-back tail and log the
+/// two warnings (no tool call at all / possibly incomplete reply).
+fn finish_bypass(x: &mut Extractor) -> String {
+    let rest = x.flush();
+    bypass::report(x);
+    rest
 }
 
 /// Streaming execution: spawns the retry pump, returns the receiver the axum
 /// body streams from. Each element is a wire-ready byte segment.
 pub async fn run_stream(
     ctx: &Ctx,
-    channel: Channel,
-    ir: &crate::ir::Ir,
-    payload: Value,
+    ir: &Ir,
+    mut body: Value,
     received_at: Instant,
     mut em: Box<dyn PortEmitter>,
 ) -> mpsc::Receiver<Result<Bytes, std::convert::Infallible>> {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
     let cfg = ctx.config.clone();
     // Resolve to an OWNED client: the spawned pump must not borrow ctx.
-    let client_owned = ctx.client(channel).cloned();
+    let client_owned = ctx.client().cloned();
     let model = ir.model.clone();
-    let stream_flag = ir.stream;
+    let bypass = ir.bypass;
+    let mut bx = arm_bypass(bypass, &mut body, &model);
+    let budget = if bypass {
+        retry::LONG_RESPONSE_BUDGET
+    } else {
+        retry::FIRST_RESPONSE_BUDGET
+    };
     tokio::spawn(async move {
         let client = match client_owned {
             Ok(c) => c,
@@ -299,7 +340,6 @@ pub async fn run_stream(
                         kind: ErrorKind::Invalid,
                         status: Some(400),
                         message: e.message,
-                        jar_refreshed_since_send: false,
                     }),
                 )
                 .await;
@@ -308,8 +348,6 @@ pub async fn run_stream(
         };
         let mut attempt: u32 = 0; // retries used so far
         let mut emitted = false;
-        // One-shot cookie self-heal latch (spec §7.4).
-        let mut self_healed = false;
         // Gateway-own pre-upstream cost (owner request 2026-08-30): request
         // received → dispatched. Measured once on the first attempt — a retry
         // would fold its backoff wait in and stop meaning anything.
@@ -325,22 +363,17 @@ pub async fn run_stream(
             // many output tokens the usage trailer reported.
             let mut first_token_at: Option<Instant> = None;
             let mut output_tokens: Option<u64> = None;
-            // Text volume forwarded this attempt, for est_tokens when usage
-            // is absent.
-            let mut ascii_chars: u64 = 0;
-            let mut other_chars: u64 = 0;
-            // Each attempt rebuilds the request inside start(): cookie
-            // regenerates requestContext + SAPISIDHASH; express rebuilds the
-            // request object (body is time-independent, §12.3).
+            // Each attempt rebuilds the request inside start() (the body is
+            // time-independent, §12.3).
             //
             // Guarded by the disconnect watch: a client that cancels during
             // dialing/TLS must not leave a request running upstream (quota red
             // line). Dropping the start future cancels the in-flight request.
-            let start_fut = client.start(&payload, &model, stream_flag);
+            let start_fut = client.start(body.clone(), &model, true);
             let started_stream = match unless_disconnected(&tx, start_fut).await {
                 Some(v) => v,
                 None => {
-                    log_disconnect(channel, &model);
+                    log_disconnect(&model);
                     return;
                 }
             };
@@ -350,7 +383,6 @@ pub async fn run_stream(
                     if !emitted && e.retryable() && attempt < cfg.retry.max {
                         attempt += 1;
                         log_retry(
-                            channel,
                             &model,
                             attempt,
                             cfg.retry.max,
@@ -364,55 +396,35 @@ pub async fn run_stream(
                         )
                         .await
                         {
-                            log_disconnect(channel, &model);
+                            log_disconnect(&model);
                             return; // client gone
                         }
                         continue 'outer;
                     }
-                    // Cookie self-heal (spec §7.4): a non-retryable AUTH
-                    // failure whose jar rolled mid-flight means the request
-                    // ran on stale credentials — exactly one extra retry on
-                    // the fresh jar, outside the retry.max budget.
-                    if !emitted && e.jar_refreshed_since_send && !self_healed {
-                        self_healed = true;
-                        tracing::warn!(
-                            channel = channel_name(channel),
-                            model = %model,
-                            "auth failed with rolled credentials; retrying once on the refreshed cookie jar"
-                        );
-                        continue 'outer;
-                    }
-                    log_give_up(channel, &model, attempt, cfg.retry.max, emitted, &e);
+                    log_give_up(&model, attempt, cfg.retry.max, emitted, &e);
                     send_all(&tx, em.on_error(&e)).await;
                     return;
                 }
             };
 
-            // First-response budget: 30s to the first semantic event. The
-            // disconnect watch runs alongside it: the whole point of the
-            // budget window is that the upstream is silent, so a send failure
-            // could not detect the cancel here. The inner block confines the
-            // borrow of `stream` to the wait itself.
-            let first_outcome = {
-                let wait = tokio::time::timeout(retry::FIRST_RESPONSE_BUDGET, stream.next());
-                unless_disconnected(&tx, wait).await
-            };
-            let first = match first_outcome {
-                Some(Ok(v)) => v,
-                None => {
-                    log_disconnect(channel, &model);
+            // First-response budget. The disconnect watch runs alongside it:
+            // the whole point of the budget window is that the upstream is
+            // silent, so a send failure could not detect the cancel here.
+            let first = match wait_next(&mut stream, &tx, bypass, Some(budget)).await {
+                Ok(v) => v,
+                Err(WaitFail::Disconnected) => {
+                    log_disconnect(&model);
                     return;
                 }
-                Some(Err(_elapsed)) => {
+                Err(WaitFail::Budget) => {
                     if !emitted && attempt < cfg.retry.max {
                         attempt += 1;
                         log_retry(
-                            channel,
                             &model,
                             attempt,
                             cfg.retry.max,
                             retry::retry_delay(&cfg.retry, attempt),
-                            "no first event within the first-response budget (30s)",
+                            "no first event within the first-response budget",
                         );
                         if !retry::wait_with_heartbeat(
                             retry::retry_delay(&cfg.retry, attempt),
@@ -421,7 +433,7 @@ pub async fn run_stream(
                         )
                         .await
                         {
-                            log_disconnect(channel, &model);
+                            log_disconnect(&model);
                             return;
                         }
                         continue 'outer;
@@ -429,10 +441,13 @@ pub async fn run_stream(
                     let e = UpstreamError {
                         kind: ErrorKind::Transport,
                         status: None,
-                        message: "upstream did not produce any content within the first-response budget (30s)".into(),
-                        jar_refreshed_since_send: false,
+                        message: format!(
+                            "upstream did not produce any content within the first-response budget \
+                             ({}s)",
+                            budget.as_secs()
+                        ),
                     };
-                    log_give_up(channel, &model, attempt, cfg.retry.max, false, &e);
+                    log_give_up(&model, attempt, cfg.retry.max, false, &e);
                     send_all(&tx, em.on_error(&e)).await;
                     return;
                 }
@@ -440,14 +455,12 @@ pub async fn run_stream(
 
             // TTFB visibility (owner request 2026-08-30): time to the FIRST
             // semantic upstream event, logged for every successful response.
-            // Bypass logs none (its upstream is non-streaming — no first
-            // token to time). The instant is kept for the end-of-stream
-            // summary (generation window + TPS).
+            // The instant is kept for the end-of-stream summary (generation
+            // window + TPS).
             if let Some(ev) = &first {
                 if !matches!(ev, Ev::Error(_)) {
                     first_token_at = Some(Instant::now());
                     tracing::info!(
-                        channel = channel_name(channel),
                         model = %model,
                         prep_us = prep_us.unwrap_or_default(),
                         ttfb_ms = started.elapsed().as_millis() as u64,
@@ -460,11 +473,20 @@ pub async fn run_stream(
             loop {
                 let Some(ev) = next else {
                     // Upstream closed the stream normally.
+                    if let Some(x) = bx.as_mut() {
+                        let rest = finish_bypass(x);
+                        if !rest.is_empty() {
+                            emitted = true;
+                            if !send_all(&tx, em.on_event(&Ev::Text(rest))).await {
+                                log_disconnect(&model);
+                                return;
+                            }
+                        }
+                    }
                     // Stream summary (owner request 2026-08-30): one line per
                     // successful stream — wall clock, generation window, TPS,
-                    // output size, retries consumed. Streaming only: the
-                    // non-stream path (run_nonstream) and bypass end
-                    // differently and log no summary.
+                    // retries consumed. Streaming only: the non-stream path
+                    // (run_nonstream) logs no summary.
                     if emitted {
                         let total_s = secs_f64(started.elapsed());
                         match first_token_at {
@@ -475,7 +497,6 @@ pub async fn run_stream(
                                     .filter(|&t| t > 0 && gen_dur.as_secs_f64() > 0.0)
                                 {
                                     Some(tokens) => tracing::info!(
-                                        channel = channel_name(channel),
                                         model = %model,
                                         total_s = total_s,
                                         gen_s = gen_s,
@@ -486,43 +507,16 @@ pub async fn run_stream(
                                         retries = attempt,
                                         "stream complete"
                                     ),
-                                    None => {
-                                        // No usable usage (the cookie channel
-                                        // never reports any): estimate from
-                                        // the text actually forwarded.
-                                        // est-marked fields — never a real
-                                        // count.
-                                        let est = est_tokens(ascii_chars, other_chars);
-                                        if est > 0 && gen_dur.as_secs_f64() > 0.0 {
-                                            tracing::info!(
-                                                channel = channel_name(channel),
-                                                model = %model,
-                                                total_s = total_s,
-                                                gen_s = gen_s,
-                                                tokens_est = est,
-                                                tps_est = (est as f64
-                                                    / gen_dur.as_secs_f64()
-                                                    * 10.0)
-                                                    .round()
-                                                    / 10.0,
-                                                retries = attempt,
-                                                "stream complete"
-                                            );
-                                        } else {
-                                            tracing::info!(
-                                                channel = channel_name(channel),
-                                                model = %model,
-                                                total_s = total_s,
-                                                gen_s = gen_s,
-                                                retries = attempt,
-                                                "stream complete"
-                                            );
-                                        }
-                                    }
+                                    None => tracing::info!(
+                                        model = %model,
+                                        total_s = total_s,
+                                        gen_s = gen_s,
+                                        retries = attempt,
+                                        "stream complete"
+                                    ),
                                 }
                             }
                             None => tracing::info!(
-                                channel = channel_name(channel),
                                 model = %model,
                                 total_s = total_s,
                                 retries = attempt,
@@ -540,7 +534,6 @@ pub async fn run_stream(
                     if !emitted && e.retryable() && attempt < cfg.retry.max {
                         attempt += 1;
                         log_retry(
-                            channel,
                             &model,
                             attempt,
                             cfg.retry.max,
@@ -554,42 +547,39 @@ pub async fn run_stream(
                         )
                         .await
                         {
-                            log_disconnect(channel, &model);
+                            log_disconnect(&model);
                             return;
                         }
                         continue 'outer;
                     }
-                    log_give_up(channel, &model, attempt, cfg.retry.max, emitted, &e);
+                    log_give_up(&model, attempt, cfg.retry.max, emitted, &e);
                     send_all(&tx, em.on_error(&e)).await;
                     return;
                 }
-                emitted = true;
-                if let Ev::Usage(u) = &ev {
-                    output_tokens = usage_output_tokens(u);
+                let events = route_event(ev, bx.as_mut());
+                if !events.is_empty() {
+                    emitted = true;
+                    for ev in &events {
+                        if let Ev::Usage(u) = ev {
+                            output_tokens = usage_output_tokens(u);
+                        }
+                        if !send_all(&tx, em.on_event(ev)).await {
+                            // Client disconnected: returning drops the
+                            // EvStream, which aborts its reader task and closes
+                            // the upstream response — the upstream stops
+                            // generating (quota red line).
+                            log_disconnect(&model);
+                            return;
+                        }
+                    }
                 }
-                if let Ev::Text(t) | Ev::Thought(t) = &ev {
-                    let (a, o) = ascii_split(t);
-                    ascii_chars += a;
-                    other_chars += o;
-                }
-                if !send_all(&tx, em.on_event(&ev)).await {
-                    // Client disconnected: returning drops the EvStream, which
-                    // aborts its reader task and closes the upstream response
-                    // — the upstream stops generating (quota red line).
-                    log_disconnect(channel, &model);
-                    return;
-                }
-                let next_ev = {
-                    let wait = stream.next();
-                    unless_disconnected(&tx, wait).await
-                };
-                match next_ev {
-                    Some(v) => next = v,
-                    None => {
-                        // Mid-stream cancel in a silent gap: no send is due,
-                        // so only the watch can see it. The upstream would
-                        // otherwise run to completion on our quota.
-                        log_disconnect(channel, &model);
+                // Mid-stream cancel in a silent gap: no send is due, so only
+                // the watch can see it. The upstream would otherwise run to
+                // completion on our quota.
+                match wait_next(&mut stream, &tx, bypass, None).await {
+                    Ok(v) => next = v,
+                    Err(_) => {
+                        log_disconnect(&model);
                         return;
                     }
                 }
@@ -600,7 +590,9 @@ pub async fn run_stream(
 }
 
 /// Non-streaming execution: aggregates events into the port result.
-/// Heartbeats do not apply; retryable failures still loop.
+/// Heartbeats do not apply; retryable failures still loop. The whole body
+/// has to land within the long response budget: nothing arrives before the
+/// answer is complete.
 ///
 /// Cancellation (spec §12.3): this runs INSIDE the request handler, so a
 /// client hangup makes hyper drop the whole handler future — which drops the
@@ -609,25 +601,22 @@ pub async fn run_stream(
 /// the log; the teardown itself is structural.
 pub async fn run_nonstream(
     ctx: &Ctx,
-    channel: Channel,
-    ir: &crate::ir::Ir,
-    payload: Value,
+    ir: &Ir,
+    mut body: Value,
     received_at: Instant,
     mut em: Box<dyn PortEmitter>,
 ) -> Result<Value, UpstreamError> {
     let cfg = ctx.config.clone();
-    let client = ctx.client(channel).map_err(|e| UpstreamError {
+    let client = ctx.client().map_err(|e| UpstreamError {
         kind: ErrorKind::Invalid,
         status: Some(400),
         message: e.message,
-        jar_refreshed_since_send: false,
     })?;
     let model = ir.model.clone();
-    let mut cancel_guard = CancelGuard::new(channel, &model);
+    let mut bx = arm_bypass(ir.bypass, &mut body, &model);
+    let mut cancel_guard = CancelGuard::new(&model);
     let mut attempt: u32 = 0;
     let mut emitted = false;
-    // One-shot cookie self-heal latch (spec §7.4).
-    let mut self_healed = false;
     // Gateway-own pre-upstream cost: request received → dispatched, measured
     // once on the first attempt (a retry would fold its backoff wait in).
     let mut prep_us: Option<u64> = None;
@@ -637,13 +626,12 @@ pub async fn run_nonstream(
         if prep_us.is_none() {
             prep_us = Some(started.saturating_duration_since(received_at).as_micros() as u64);
         }
-        let mut stream = match client.start(&payload, &model, false).await {
+        let mut stream = match client.start(body.clone(), &model, false).await {
             Ok(s) => s,
             Err(e) => {
                 if !emitted && e.retryable() && attempt < cfg.retry.max {
                     attempt += 1;
                     log_retry(
-                        channel,
                         &model,
                         attempt,
                         cfg.retry.max,
@@ -653,35 +641,23 @@ pub async fn run_nonstream(
                     backoff_sleep(&cfg, attempt).await;
                     continue 'outer;
                 }
-                // Cookie self-heal (spec §7.4): stale-credentials AUTH
-                // failure gets exactly one retry on the refreshed jar.
-                if !emitted && e.jar_refreshed_since_send && !self_healed {
-                    self_healed = true;
-                    tracing::warn!(
-                        channel = channel_name(channel),
-                        model = %model,
-                        "auth failed with rolled credentials; retrying once on the refreshed cookie jar"
-                    );
-                    continue 'outer;
-                }
-                log_give_up(channel, &model, attempt, cfg.retry.max, emitted, &e);
+                log_give_up(&model, attempt, cfg.retry.max, emitted, &e);
                 cancel_guard.disarm();
                 return Err(e);
             }
         };
         // First-response budget on the very first event.
-        let first = match tokio::time::timeout(retry::FIRST_RESPONSE_BUDGET, stream.next()).await {
+        let first = match tokio::time::timeout(retry::LONG_RESPONSE_BUDGET, stream.next()).await {
             Ok(v) => v,
             Err(_) => {
                 if !emitted && attempt < cfg.retry.max {
                     attempt += 1;
                     log_retry(
-                        channel,
                         &model,
                         attempt,
                         cfg.retry.max,
                         retry::retry_delay(&cfg.retry, attempt),
-                        "no first event within the first-response budget (30s)",
+                        "no response within the first-response budget",
                     );
                     backoff_sleep(&cfg, attempt).await;
                     continue 'outer;
@@ -689,21 +665,22 @@ pub async fn run_nonstream(
                 let e = UpstreamError {
                     kind: ErrorKind::Transport,
                     status: None,
-                    message: "upstream did not produce any content within the first-response budget (30s)".into(),
-                    jar_refreshed_since_send: false,
+                    message: format!(
+                        "upstream did not produce the response within the first-response budget \
+                         ({}s)",
+                        retry::LONG_RESPONSE_BUDGET.as_secs()
+                    ),
                 };
-                log_give_up(channel, &model, attempt, cfg.retry.max, false, &e);
+                log_give_up(&model, attempt, cfg.retry.max, false, &e);
                 cancel_guard.disarm();
                 return Err(e);
             }
         };
         // TTFB visibility (owner request 2026-08-30): even non-streaming
-        // replies are aggregated from the upstream's event stream, so the
-        // first event IS the first token. Bypass logs none (§9.5).
+        // replies carry a time-to-first-event reading.
         if let Some(ev) = &first {
             if !matches!(ev, Ev::Error(_)) {
                 tracing::info!(
-                    channel = channel_name(channel),
                     model = %model,
                     prep_us = prep_us.unwrap_or_default(),
                     ttfb_ms = started.elapsed().as_millis() as u64,
@@ -714,6 +691,12 @@ pub async fn run_nonstream(
         let mut next = first;
         loop {
             let Some(ev) = next else {
+                if let Some(x) = bx.as_mut() {
+                    let rest = finish_bypass(x);
+                    if !rest.is_empty() {
+                        em.on_event(&Ev::Text(rest));
+                    }
+                }
                 cancel_guard.disarm();
                 return Ok(em.take_result());
             };
@@ -721,7 +704,6 @@ pub async fn run_nonstream(
                 if !emitted && e.retryable() && attempt < cfg.retry.max {
                     attempt += 1;
                     log_retry(
-                        channel,
                         &model,
                         attempt,
                         cfg.retry.max,
@@ -731,317 +713,20 @@ pub async fn run_nonstream(
                     backoff_sleep(&cfg, attempt).await;
                     continue 'outer;
                 }
-                log_give_up(channel, &model, attempt, cfg.retry.max, emitted, &e);
+                log_give_up(&model, attempt, cfg.retry.max, emitted, &e);
                 cancel_guard.disarm();
                 return Err(e);
             }
-            emitted = true;
-            em.on_event(&ev); // aggregates in non-stream mode
+            let events = route_event(ev, bx.as_mut());
+            if !events.is_empty() {
+                emitted = true;
+                for ev in &events {
+                    em.on_event(ev); // aggregates in non-stream mode
+                }
+            }
             next = stream.next().await;
         }
     }
-}
-
-/// Bypass (fake-streaming) execution (spec §9.5): the client streams over the
-/// `fake-streaming/express/<model>` alias while the upstream request runs
-/// NON-streaming (express `:generateContent`). During every silent stretch
-/// the pump emits `: keep-alive` heartbeats — that keeps first-byte-timeout
-/// clients alive and doubles as disconnect detection (a failed heartbeat
-/// write tears everything down within one cadence step). When the complete
-/// upstream response has arrived, the aggregated events are flushed through
-/// the normal streaming emitter in one burst (role chunk → content →
-/// finish → [DONE]). Heartbeats never count as emitted content (§12.3), so
-/// retryable upstream failures keep their full retry budget. Retry
-/// decisions are logged like every other path; there is no TTFB line (the
-/// upstream request is non-streaming, no first token exists) but a
-/// `bypass complete` INFO line closes the request with total time, prep_us
-/// and retries (owner request 2026-08-31: bypass previously had zero
-/// timing visibility — a long silent wait was indistinguishable from a hang).
-pub async fn run_bypass(
-    ctx: &Ctx,
-    ir: &crate::ir::Ir,
-    payload: Value,
-    received_at: Instant,
-    mut em: Box<dyn PortEmitter>,
-) -> mpsc::Receiver<Result<Bytes, std::convert::Infallible>> {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
-    let cfg = ctx.config.clone();
-    // Bypass is hard-wired to the express channel (§9.5); the dispatch gate
-    // has already rejected every other routing.
-    let client_owned = ctx.client(Channel::Express).cloned();
-    let model = ir.model.clone();
-    // Gateway-own cost, same clock origin as the streaming pumps (includes
-    // body read + parse on both ports since 2026-08-31).
-    let prep_us = received_at.elapsed().as_micros() as u64;
-    tokio::spawn(async move {
-        let client = match client_owned {
-            Ok(c) => c,
-            Err(e) => {
-                send_all(
-                    &tx,
-                    em.on_error(&UpstreamError {
-                        kind: ErrorKind::Invalid,
-                        status: Some(400),
-                        message: e.message,
-                        jar_refreshed_since_send: false,
-                    }),
-                )
-                .await;
-                return;
-            }
-        };
-        let mut attempt: u32 = 0;
-        'outer: loop {
-            // Non-streaming upstream: stream=false regardless of the client's
-            // SSE request (that is the whole point of bypass).
-            //
-            // Phase 1: drive start() under the heartbeat cadence. On
-            // :generateContent the response HEADERS arrive only when the
-            // whole answer is ready, so TTFB is most of the silent window —
-            // heartbeats must already flow here (live-measured: a 13.6s
-            // generation produced zero heartbeats when only the body phase
-            // was monitored). timeout() cancels only its own poll tick, the
-            // pinned future keeps its progress (I/O wakes drive it forward).
-            //
-            // A heartbeat write failure is the disconnect signal, but only at
-            // 3s granularity and only if a write is due; the disconnect watch
-            // makes a cancel abort the upstream request immediately (dropping
-            // the pinned future cancels the request — quota red line).
-            let start_fut = client.start(&payload, &model, false);
-            tokio::pin!(start_fut);
-            let mut waited = std::time::Duration::ZERO;
-            let mut stream = loop {
-                let polled = {
-                    let tick = tokio::time::timeout(retry::HEARTBEAT_EVERY, start_fut.as_mut());
-                    unless_disconnected(&tx, tick).await
-                };
-                let Some(polled) = polled else {
-                    log_disconnect(Channel::Express, &model);
-                    return;
-                };
-                match polled {
-                    Ok(Ok(s)) => break s,
-                    Ok(Err(e)) => {
-                        if e.retryable() && attempt < cfg.retry.max {
-                            attempt += 1;
-                            log_retry(
-                                Channel::Express,
-                                &model,
-                                attempt,
-                                cfg.retry.max,
-                                retry::retry_delay(&cfg.retry, attempt),
-                                &e.message,
-                            );
-                            if !retry::wait_with_heartbeat(
-                                retry::retry_delay(&cfg.retry, attempt),
-                                true,
-                                &tx,
-                            )
-                            .await
-                            {
-                                log_disconnect(Channel::Express, &model);
-                                return; // client gone
-                            }
-                            continue 'outer;
-                        }
-                        log_give_up(Channel::Express, &model, attempt, cfg.retry.max, false, &e);
-                        send_all(&tx, em.on_error(&e)).await;
-                        return;
-                    }
-                    Err(_elapsed) => {
-                        waited += retry::HEARTBEAT_EVERY;
-                        if waited >= retry::BYPASS_FIRST_RESPONSE_BUDGET {
-                            if attempt < cfg.retry.max {
-                                attempt += 1;
-                                log_retry(
-                                    Channel::Express,
-                                    &model,
-                                    attempt,
-                                    cfg.retry.max,
-                                    retry::retry_delay(&cfg.retry, attempt),
-                                    "no response within the bypass first-response budget",
-                                );
-                                if !retry::wait_with_heartbeat(
-                                    retry::retry_delay(&cfg.retry, attempt),
-                                    true,
-                                    &tx,
-                                )
-                                .await
-                                {
-                                    log_disconnect(Channel::Express, &model);
-                                    return;
-                                }
-                                continue 'outer;
-                            }
-                            let e = UpstreamError {
-                                kind: ErrorKind::Transport,
-                                status: None,
-                                message: format!(
-                                    "upstream did not produce any content within the bypass \
-                                     first-response budget ({}s)",
-                                    retry::BYPASS_FIRST_RESPONSE_BUDGET.as_secs()
-                                ),
-                                jar_refreshed_since_send: false,
-                            };
-                            log_give_up(
-                                Channel::Express,
-                                &model,
-                                attempt,
-                                cfg.retry.max,
-                                false,
-                                &e,
-                            );
-                            send_all(&tx, em.on_error(&e)).await;
-                            return;
-                        }
-                        // Keep-alive + disconnect detection (3s granularity).
-                        if tx
-                            .send(Ok(Bytes::from_static(retry::HEARTBEAT)))
-                            .await
-                            .is_err()
-                        {
-                            log_disconnect(Channel::Express, &model);
-                            return; // client gone: drop upstream + pump
-                        }
-                    }
-                }
-            };
-
-            // Phase 2: collect the complete upstream response, heartbeating
-            // through every silent stretch. The budget bounds only the wait
-            // for the FIRST event (a non-stream upstream emits everything at
-            // once at the end); afterwards the cadence runs unbounded. The
-            // accumulated events are capped in total size (64MB): a runaway
-            // upstream emitting endless events must not grow this Vec without
-            // bound (memory red line; Invalid = no retry, the flood would
-            // just repeat).
-            let mut events: Vec<Ev> = Vec::new();
-            let mut events_bytes: usize = 0;
-            let mut flooded = false;
-            let outcome = loop {
-                let polled = {
-                    let tick = tokio::time::timeout(retry::HEARTBEAT_EVERY, stream.next());
-                    unless_disconnected(&tx, tick).await
-                };
-                let Some(polled) = polled else {
-                    log_disconnect(Channel::Express, &model);
-                    return;
-                };
-                match polled {
-                    Ok(Some(Ev::Error(e))) => break Err(e),
-                    Ok(Some(ev)) => {
-                        events_bytes += match &ev {
-                            Ev::Text(t) | Ev::Thought(t) => t.len(),
-                            Ev::Image { b64, .. } => b64.len(),
-                            _ => 0,
-                        };
-                        if events_bytes > MAX_BYPASS_EVENTS_BYTES {
-                            flooded = true;
-                            break Ok(());
-                        }
-                        events.push(ev);
-                        waited = std::time::Duration::ZERO;
-                    }
-                    Ok(None) => break Ok(()),
-                    Err(_elapsed) => {
-                        waited += retry::HEARTBEAT_EVERY;
-                        if events.is_empty() && waited >= retry::BYPASS_FIRST_RESPONSE_BUDGET {
-                            break Err(UpstreamError {
-                                kind: ErrorKind::Transport,
-                                status: None,
-                                message: format!(
-                                    "upstream did not produce any content within the bypass \
-                                     first-response budget ({}s)",
-                                    retry::BYPASS_FIRST_RESPONSE_BUDGET.as_secs()
-                                ),
-                                jar_refreshed_since_send: false,
-                            });
-                        }
-                        // Keep-alive + disconnect detection (3s granularity).
-                        if tx
-                            .send(Ok(Bytes::from_static(retry::HEARTBEAT)))
-                            .await
-                            .is_err()
-                        {
-                            log_disconnect(Channel::Express, &model);
-                            return; // client gone: drop upstream + pump
-                        }
-                    }
-                }
-            };
-
-            if flooded {
-                let e = UpstreamError {
-                    kind: ErrorKind::Invalid,
-                    status: None,
-                    message: format!(
-                        "bypass aggregated events exceeded the buffer limit \
-                         ({MAX_BYPASS_EVENTS_BYTES} bytes)"
-                    ),
-                    jar_refreshed_since_send: false,
-                };
-                log_give_up(Channel::Express, &model, attempt, cfg.retry.max, false, &e);
-                send_all(&tx, em.on_error(&e)).await;
-                return;
-            }
-
-            let e = match outcome {
-                Ok(()) => match events.iter().find_map(|ev| match ev {
-                    Ev::Error(e) => Some(e.clone()),
-                    _ => None,
-                }) {
-                    Some(e) => e,
-                    None => {
-                        // Success: one-shot flush of the whole answer. The
-                        // summary line is the only timing visibility bypass
-                        // has (no first token exists upstream-side).
-                        tracing::info!(
-                            channel = "express",
-                            model = %model,
-                            total_s = secs_f64(received_at.elapsed()),
-                            prep_us,
-                            retries = attempt,
-                            "bypass complete"
-                        );
-                        for ev in &events {
-                            if !send_all(&tx, em.on_event(ev)).await {
-                                log_disconnect(Channel::Express, &model);
-                                return; // client disconnected mid-flush
-                            }
-                        }
-                        send_all(&tx, em.on_stream_end()).await;
-                        return;
-                    }
-                },
-                Err(e) => e,
-            };
-
-            // Failure path: nothing semantic has been written yet, so the
-            // §12.3 red line still allows retrying.
-            if e.retryable() && attempt < cfg.retry.max {
-                attempt += 1;
-                log_retry(
-                    Channel::Express,
-                    &model,
-                    attempt,
-                    cfg.retry.max,
-                    retry::retry_delay(&cfg.retry, attempt),
-                    &e.message,
-                );
-                if !retry::wait_with_heartbeat(retry::retry_delay(&cfg.retry, attempt), true, &tx)
-                    .await
-                {
-                    log_disconnect(Channel::Express, &model);
-                    return;
-                }
-                continue 'outer;
-            }
-            log_give_up(Channel::Express, &model, attempt, cfg.retry.max, false, &e);
-            send_all(&tx, em.on_error(&e)).await;
-            return;
-        }
-    });
-    rx
 }
 
 #[cfg(test)]
@@ -1084,18 +769,107 @@ mod tests {
         assert_eq!(secs_f64(Duration::ZERO), 0.0);
     }
 
+    #[tokio::test]
+    async fn route_event_drops_undeclared_tool_calls_without_bypass() {
+        let ev = Ev::ToolCallDelta {
+            name: "get_weather".into(),
+            delta: "{}".into(),
+        };
+        assert!(route_event(ev, None).is_empty());
+        assert_eq!(route_event(Ev::Finish("STOP"), None).len(), 1);
+        // With the bypass armed, the transport tool's arguments become text.
+        let plan = Plan::new();
+        let mut x = Extractor::new(&plan);
+        let out = route_event(
+            Ev::ToolCallDelta {
+                name: plan.tool().to_string(),
+                delta: "{\"content\":\"hi\"}".into(),
+            },
+            Some(&mut x),
+        );
+        assert!(matches!(&out[..], [Ev::Text(t)] if t == "hi"));
+    }
+
+    /// An upstream that never produces an event.
+    fn silent_stream() -> EvStream {
+        let (_tx, rx) = mpsc::channel::<Ev>(4);
+        EvStream::new(rx, tokio::spawn(std::future::pending::<()>))
+    }
+
+    #[tokio::test]
+    async fn waiting_with_heartbeats_gives_up_at_the_budget() {
+        let mut stream = silent_stream();
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(16);
+        let step = Duration::from_millis(10);
+        let outcome = wait_next_with_step(
+            &mut stream,
+            &tx,
+            true,
+            Some(Duration::from_millis(25)),
+            step,
+        )
+        .await;
+        assert!(matches!(outcome, Err(WaitFail::Budget)));
+        // Two full steps of silence produced two heartbeats; the third step
+        // crossed the budget and gave up without one.
+        let mut beats = 0;
+        while let Some(Ok(b)) = rx.try_recv().ok() {
+            assert_eq!(&b[..], retry::HEARTBEAT);
+            beats += 1;
+        }
+        assert_eq!(beats, 2);
+    }
+
+    #[tokio::test]
+    async fn waiting_without_a_budget_only_watches_the_client() {
+        let mut stream = silent_stream();
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(16);
+        // The client hangs up mid-wait: the wait ends as a disconnect, with
+        // no heartbeat written (heartbeat mode is off).
+        let watcher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            drop(rx);
+        });
+        let outcome = wait_next_with_step(
+            &mut stream,
+            &tx,
+            false,
+            None,
+            Duration::from_millis(5),
+        )
+        .await;
+        watcher.await.unwrap();
+        assert!(matches!(outcome, Err(WaitFail::Disconnected)));
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn waiting_returns_the_event_when_it_arrives() {
+        let (upstream_tx, rx) = mpsc::channel::<Ev>(4);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = upstream_tx.send(Ev::Finish("STOP")).await;
+        });
+        let mut stream = EvStream::new(rx, tokio::spawn(std::future::pending::<()>));
+        let (tx, _rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(16);
+        let outcome = wait_next_with_step(
+            &mut stream,
+            &tx,
+            true,
+            Some(Duration::from_secs(1)),
+            Duration::from_millis(5),
+        )
+        .await;
+        assert!(matches!(outcome, Ok(Some(Ev::Finish("STOP")))));
+    }
+
     #[test]
-    fn est_tokens_ballpark_counts() {
-        // ~4 ASCII chars per token, ~1 per non-ASCII char — ballpark only.
-        assert_eq!(ascii_split("Hello, world!"), (13, 0));
-        assert_eq!(ascii_split("你好"), (0, 2));
-        assert_eq!(ascii_split("Hi 你好!"), (4, 2));
-        assert_eq!(ascii_split(""), (0, 0));
-        assert_eq!(est_tokens(0, 0), 0);
-        assert_eq!(est_tokens(8, 0), 2); // pure ASCII: len / 4
-        assert_eq!(est_tokens(0, 10), 10); // pure CJK: 1:1
-        assert_eq!(est_tokens(12, 6), 9); // mixed: 3 + 6
-                                          // ASCII remainder shorter than a token still yields the CJK count.
-        assert_eq!(est_tokens(3, 4), 4);
+    fn arm_bypass_only_when_requested() {
+        let mut body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
+        assert!(arm_bypass(false, &mut body, "m").is_none());
+        assert!(body.get("tools").is_none());
+        let x = arm_bypass(true, &mut body, "m").unwrap();
+        assert!(body["tools"][0]["function"]["name"].is_string());
+        assert_eq!(body["tools"][0]["function"]["name"], x.tool());
     }
 }

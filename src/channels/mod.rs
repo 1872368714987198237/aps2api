@@ -1,18 +1,21 @@
-//! Upstream channels (spec §4): enum-dispatched express / cookie clients.
+//! Upstream event streams: byte pumps and the chat.completions → `Ev`
+//! extraction.
 //!
-//! Both channels parse upstream bytes into the unified internal event stream
-//! (`Ev`), so the port layers format one shared shape.
+//! Every upstream response (SSE stream or single JSON body) is parsed into the
+//! unified internal event stream (`Ev`), so both port layers format one
+//! shared shape.
 
-pub mod cookie;
 pub mod express;
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use crate::errs;
 use crate::ir::{ErrorKind, Ev, UpstreamError};
+
+pub use express::ExpressClient;
 
 /// Started upstream attempt: a live event stream plus the ability to detect
 /// that the upstream closed without any error event.
@@ -50,41 +53,40 @@ impl Drop for EvStream {
     }
 }
 
-#[derive(Clone)]
-pub enum UpstreamClient {
-    Express(express::ExpressClient),
-    Cookie(cookie::CookieClient),
+fn transport_err(message: String) -> Ev {
+    Ev::Error(UpstreamError {
+        kind: ErrorKind::Transport,
+        status: None,
+        message,
+    })
 }
 
-impl UpstreamClient {
-    /// Send one request attempt and return the event stream. Transport /
-    /// HTTP-status failures surface as Err (retryable ones before any client
-    /// output allow the retry loop to run again); in-stream failures arrive
-    /// as `Ev::Error`.
-    pub async fn start(
-        &self,
-        payload: &Value,
-        model: &str,
-        stream: bool,
-    ) -> Result<EvStream, UpstreamError> {
-        match self {
-            UpstreamClient::Express(c) => c.start(payload, model, stream).await,
-            UpstreamClient::Cookie(c) => c.start(payload, model, stream).await,
-        }
-    }
-}
+/// Cap for one buffered SSE line / body: a `data:` payload carrying a base64
+/// image can reach ~27MB, so 64MB leaves headroom. A longer line means the
+/// peer is not speaking the protocol — fail the stream instead of growing
+/// memory.
+pub(crate) const MAX_SSE_LINE: usize = 64 * 1024 * 1024;
 
-fn ends_with_unspecified(s: &str) -> bool {
-    s.ends_with("_UNSPECIFIED")
-}
+/// Byte cap for one upstream ERROR body (spec §13.2): error bodies carry a
+/// short JSON message for logs and the client-facing hint — a hostile or
+/// broken peer must not be able to grow proxy memory through an error
+/// response.
+pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
 
-// ---------------------------------------------------------------------------
-// Byte-stream pumps (shared by both channels; generic over the HTTP client).
-// ---------------------------------------------------------------------------
-
-async fn emit_json(tx: &mpsc::Sender<Ev>, data: &str) {
+async fn emit_json<F>(tx: &mpsc::Sender<Ev>, data: &str, mut extract: F)
+where
+    F: FnMut(&mut Value, &mut Vec<Ev>),
+{
     match serde_json::from_str::<Value>(data) {
-        Ok(chunk) => emit_chunk(tx, chunk).await,
+        Ok(mut chunk) => {
+            let mut events = Vec::new();
+            extract(&mut chunk, &mut events);
+            for ev in events {
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+        }
         Err(e) => {
             let _ = tx
                 .send(Ev::Error(errs::classify_error(
@@ -96,36 +98,27 @@ async fn emit_json(tx: &mpsc::Sender<Ev>, data: &str) {
     }
 }
 
-/// Extraction over one parsed upstream chunk (both pumps converge here).
-async fn emit_chunk(tx: &mpsc::Sender<Ev>, mut chunk: Value) {
-    let mut events = Vec::new();
-    extract_from_chunk(&mut chunk, &mut events);
-    for ev in events {
-        if tx.send(ev).await.is_err() {
-            return;
-        }
+/// One SSE line: `data: <json>` is an event; comment (`: ...`) and blank
+/// lines are ignored; `[DONE]` ends the OpenAI protocol and produces nothing.
+async fn handle_line<F>(line: &str, tx: &mpsc::Sender<Ev>, extract: F)
+where
+    F: FnMut(&mut Value, &mut Vec<Ev>),
+{
+    let Some(data) = line.strip_prefix("data:") else {
+        return;
+    };
+    let data = data.trim();
+    if !data.is_empty() && data != "[DONE]" {
+        emit_json(tx, data, extract).await;
     }
 }
 
-fn transport_err(message: String) -> Ev {
-    Ev::Error(UpstreamError {
-        kind: ErrorKind::Transport,
-        status: None,
-        message,
-        jar_refreshed_since_send: false,
-    })
-}
-
-/// Cap for one buffered SSE line: a `data:` payload carrying a base64 image
-/// can reach ~27MB, so 64MB leaves headroom. A longer line means the peer is
-/// not speaking the protocol — fail the stream instead of growing memory.
-pub(crate) const MAX_SSE_LINE: usize = 64 * 1024 * 1024;
-
-/// SSE pump (spec §13.3): one `data: <json>` per event; comment and empty
-/// lines ignored; no `[DONE]` marker in the Gemini protocol. Lines are
-/// decoded from COMPLETE line bytes only (byte-level buffering — a
-/// multi-byte UTF-8 sequence split across chunk boundaries must never be
-/// lossy-decoded per chunk; see the buffer note below).
+/// SSE pump (spec §13.3). Lines are decoded from COMPLETE line bytes only
+/// (byte-level buffering — a multi-byte UTF-8 sequence split across chunk
+/// boundaries must never be lossy-decoded per chunk; see the buffer note
+/// below). A final line without its trailing newline is still dispatched at
+/// end of file, as the SSE spec requires — dropping it would lose the last
+/// chunk of a stream.
 pub(crate) async fn pump_sse<S, E>(stream: S, tx: mpsc::Sender<Ev>)
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
@@ -159,13 +152,7 @@ where
                 while let Some(rel) = buf[consumed..].iter().position(|&b| b == b'\n') {
                     let pos = consumed + rel;
                     let line = String::from_utf8_lossy(&buf[consumed..pos]);
-                    if let Some(data) = line.strip_prefix("data:") {
-                        let data = data.trim();
-                        if !data.is_empty() && data != "[DONE]" {
-                            emit_json(&tx, data).await;
-                        }
-                    }
-                    // comment lines (`: ...`) and blank lines: ignored
+                    handle_line(&line, &tx, extract_oai).await;
                     consumed = pos + 1;
                 }
                 if consumed > 0 {
@@ -181,7 +168,6 @@ where
                             message: format!(
                                 "upstream SSE line exceeded the buffer limit ({max_line} bytes)"
                             ),
-                            jar_refreshed_since_send: false,
                         }))
                         .await;
                     return;
@@ -193,92 +179,23 @@ where
                     .await;
                 return;
             }
-            None => break,
+            None => {
+                // End of file: whatever is left is the final line.
+                if !buf.is_empty() {
+                    let line = String::from_utf8_lossy(&buf);
+                    handle_line(&line, &tx, extract_oai).await;
+                }
+                break;
+            }
         }
     }
 }
 
-/// Concatenated-JSON pump (spec §13.1): batchGraphql streams consecutive
-/// top-level JSON objects; the bracket-balancing scanner extracts them as
-/// borrowed slices and the channel-specific `extract` callback turns each
-/// object into events. Raw bytes go in untouched — the scanner is
-/// byte-native, and each yielded object is decoded from its COMPLETE byte
-/// range, so multi-byte chars split across chunks survive intact.
-pub(crate) async fn pump_concat<S, E, F>(mut stream: S, tx: mpsc::Sender<Ev>, mut extract: F)
-where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-    E: std::fmt::Display,
-    F: FnMut(&mut Value, &mut Vec<Ev>),
-{
-    let mut scanner = crate::streamscan::JsonStreamScanner::new();
-    loop {
-        match stream.next().await {
-            Some(Ok(bytes)) => {
-                for range in scanner.feed(&bytes) {
-                    match serde_json::from_slice::<Value>(scanner.object(range)) {
-                        Ok(mut v) => {
-                            let mut events = Vec::new();
-                            extract(&mut v, &mut events);
-                            // The batchGraphql endpoint does not guarantee
-                            // closing the HTTP response promptly after the
-                            // final chunk — waiting for EOF can hang until
-                            // the transport timeout. A real finishReason
-                            // (proto `*_UNSPECIFIED` is already filtered by
-                            // the extractor) is the end of the answer: send
-                            // this object's events, then drop the response
-                            // (RST_STREAM on HTTP/2, which also stops any
-                            // trailing generation).
-                            let finished = events.iter().any(|e| matches!(e, Ev::Finish(_)));
-                            for ev in events {
-                                if tx.send(ev).await.is_err() {
-                                    return;
-                                }
-                            }
-                            if finished {
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx
-                                .send(Ev::Error(errs::classify_error(
-                                    None,
-                                    format!("upstream returned invalid JSON: {e}"),
-                                )))
-                                .await;
-                        }
-                    }
-                }
-                if scanner.overflowed() {
-                    let _ = tx
-                        .send(Ev::Error(errs::classify_error(
-                            None,
-                            format!(
-                                "upstream JSON object exceeded the scan buffer limit \
-                                 ({} bytes)",
-                                crate::streamscan::MAX_SCAN_BUFFER
-                            ),
-                        )))
-                        .await;
-                    return;
-                }
-            }
-            Some(Err(e)) => {
-                let _ = tx
-                    .send(transport_err(format!("upstream stream interrupted: {e}")))
-                    .await;
-                return;
-            }
-            None => break,
-        }
-    }
-    scanner.finish();
-}
-
-/// Single-JSON pump: the whole body is one GenerateContentResponse. The body
-/// is accumulated STREAMING with the same 64MB cap as the SSE line buffer —
+/// Single-JSON pump: the whole body is one chat.completion. The body is
+/// accumulated STREAMING with the same 64MB cap as the SSE line buffer —
 /// `resp.bytes()` (unbounded whole-body read) would let a runaway upstream
-/// allocate without limit (2026-08-31 GC hardening); crossing the cap fails
-/// the attempt as non-retryable Invalid.
+/// allocate without limit; crossing the cap fails the attempt as
+/// non-retryable Invalid.
 pub(crate) async fn pump_single<S, E>(stream: S, tx: mpsc::Sender<Ev>)
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
@@ -309,7 +226,6 @@ pub(crate) async fn pump_single_with_limit<S, E>(
                                 "upstream response body exceeded the buffer limit \
                                  ({max_bytes} bytes)"
                             ),
-                            jar_refreshed_since_send: false,
                         }))
                         .await;
                     return;
@@ -327,7 +243,15 @@ pub(crate) async fn pump_single_with_limit<S, E>(
         }
     }
     match serde_json::from_slice::<Value>(&buf) {
-        Ok(chunk) => emit_chunk(&tx, chunk).await,
+        Ok(mut chunk) => {
+            let mut events = Vec::new();
+            extract_oai(&mut chunk, &mut events);
+            for ev in events {
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+        }
         Err(e) => {
             let _ = tx
                 .send(Ev::Error(errs::classify_error(
@@ -338,13 +262,6 @@ pub(crate) async fn pump_single_with_limit<S, E>(
         }
     }
 }
-
-/// Byte cap for one upstream ERROR body (spec §13.2): error bodies carry a
-/// short JSON message for logs and the client-facing hint — a hostile or
-/// broken peer must not be able to grow proxy memory through an error
-/// response (the fourth member of the unbounded-read family closed on
-/// 2026-08-31, after the pump buffers, single-JSON bodies and image reads).
-pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// Read an error-response body as a lossy string, stopping hard at `cap`
 /// bytes: the read is abandoned mid-stream once the cap is reached, so a
@@ -380,132 +297,99 @@ where
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// `part.thought` may arrive as bool or as the STRING "true"/"True"/"false"
-/// (spec trap 6: a string "false" is falsy — compare by content).
-fn thought_flag(part: &Value) -> bool {
-    match part.get("thought") {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => matches!(s.as_str(), "true" | "True"),
-        _ => false,
+/// OpenAI finish_reason → normalized reason.
+fn map_finish_reason(reason: &str) -> &'static str {
+    match reason {
+        "length" => "MAX_TOKENS",
+        "content_filter" => "SAFETY",
+        // stop, tool_calls, function_call: all mean a normal stop.
+        _ => "STOP",
     }
 }
 
-/// True when `part[key]` exists and carries any non-empty value at any depth
-/// (batchGraphql proto3 shells hold empty strings/objects for every field).
-fn shell_part_nonempty(part: &Value, key: &str) -> bool {
-    fn any_nonempty(v: &Value) -> bool {
-        match v {
-            Value::Null => false,
-            Value::String(s) => !s.is_empty(),
-            Value::Object(m) => m.values().any(any_nonempty),
-            Value::Array(a) => a.iter().any(any_nonempty),
-            _ => true,
+/// OpenAI usage → the Gemini usageMetadata shape both emitters already speak.
+/// `completion_tokens` counts candidates AND reasoning tokens; the reasoning
+/// share is reported separately (`completion_tokens_details.reasoning_tokens`),
+/// so candidates = completion − reasoning.
+fn usage_to_gemini(usage: &Map<String, Value>) -> Value {
+    let count = |k: &str| usage.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let reasoning = usage
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let completion = count("completion_tokens");
+    let mut out = Map::new();
+    out.insert("promptTokenCount".into(), Value::from(count("prompt_tokens")));
+    out.insert(
+        "candidatesTokenCount".into(),
+        Value::from((completion - reasoning).max(0)),
+    );
+    if reasoning > 0 {
+        out.insert("thoughtsTokenCount".into(), Value::from(reasoning));
+    }
+    out.insert("totalTokenCount".into(), Value::from(count("total_tokens")));
+    Value::Object(out)
+}
+
+/// One chat.completions chunk → events. Handles both shapes: a streaming
+/// chunk (`choices[].delta`) and the non-streaming body (`choices[].message`).
+/// Usage arrives on the final streaming chunk (empty `choices`, only with
+/// `stream_options.include_usage`) or on the non-streaming body.
+pub fn extract_oai(chunk: &mut Value, out: &mut Vec<Ev>) {
+    if let Some(Value::Object(usage)) = chunk.get_mut("usage").map(Value::take) {
+        if !usage.is_empty() {
+            out.push(Ev::Usage(usage_to_gemini(&usage)));
         }
     }
-    part.get(key).is_some_and(any_nonempty)
-}
-
-/// Unified chunk extraction (spec §13.2): one standard Gemini chunk ->
-/// zero or more events. `*_UNSPECIFIED` proto defaults are filtered.
-///
-/// Takes `&mut Value` and MOVES the fields it consumes (remove, not clone):
-/// this runs once per streamed event — a `to_string()` per text part is a
-/// heap allocation + copy on the hottest path in the process. The chunk is
-/// parsed and dropped right after; nobody re-reads it.
-pub fn extract_from_chunk(chunk: &mut Value, out: &mut Vec<Ev>) {
-    // promptFeedback.blockReason (+ optional blockReasonMessage).
-    if let Some(pf) = chunk
-        .get_mut("promptFeedback")
-        .and_then(Value::as_object_mut)
-    {
-        let reason = match pf.remove("blockReason") {
-            Some(Value::String(r)) => Some(r),
-            _ => None,
+    let Some(choices) = chunk.get_mut("choices").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for choice in choices {
+        if let Some(Value::String(finish)) = choice.get_mut("finish_reason").map(Value::take) {
+            if !finish.is_empty() {
+                out.push(Ev::Finish(map_finish_reason(&finish)));
+            }
+        }
+        let is_delta = choice.get("delta").is_some();
+        let Some(msg) = (if is_delta {
+            choice.get_mut("delta")
+        } else {
+            choice.get_mut("message")
+        }) else {
+            continue;
         };
-        if let Some(reason) = reason {
-            if !reason.is_empty() && !ends_with_unspecified(&reason) {
-                let mut msg = reason;
-                if let Some(Value::String(extra)) = pf.remove("blockReasonMessage") {
-                    if !extra.is_empty() {
-                        msg = format!("{msg}: {extra}");
-                    }
-                }
-                out.push(Ev::Blocked(msg));
-            }
-        }
-    }
-
-    if let Some(candidates) = chunk.get_mut("candidates").and_then(Value::as_array_mut) {
-        for cand in candidates {
-            if let Some(content) = cand.get_mut("content").and_then(Value::as_object_mut) {
-                if let Some(Value::Array(parts)) = content.get_mut("parts") {
-                    for part in parts.iter_mut() {
-                        // batchGraphql parts are proto3-style: EVERY field is
-                        // present with an empty value (functionCall.name="",
-                        // inlineData:{mimeType:"",data:""}, executableCode with
-                        // enum-default strings, ...). Text extraction runs FIRST
-                        // so shell fields can never swallow real content;
-                        // tool/code/image fields only count when they carry
-                        // actual content (live-tested 2026-08-30).
-                        if let Some(Value::String(text)) = part.get_mut("text").map(Value::take) {
-                            if !text.is_empty() {
-                                if thought_flag(part) {
-                                    out.push(Ev::Thought(text));
-                                } else {
-                                    out.push(Ev::Text(text));
-                                }
-                                continue;
-                            }
-                            // Empty shell text falls through to the field checks.
-                        }
-                        if part
-                            .get("functionCall")
-                            .and_then(|fc| fc.get("name"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| !n.is_empty())
-                        {
-                            tracing::debug!("dropped functionCall part (no tool support)");
-                            continue;
-                        }
-                        let (mime, data) =
-                            match part.get_mut("inlineData").and_then(Value::as_object_mut) {
-                                Some(inline) => {
-                                    let mime = match inline.remove("mimeType") {
-                                        Some(Value::String(m)) if !m.is_empty() => Some(m),
-                                        _ => None,
-                                    };
-                                    let data = match inline.remove("data") {
-                                        Some(Value::String(d)) if !d.is_empty() => Some(d),
-                                        _ => None,
-                                    };
-                                    (mime, data)
-                                }
-                                None => (None, None),
-                            };
-                        if let (Some(mime), Some(data)) = (mime, data) {
-                            out.push(Ev::Image { mime, b64: data });
-                            continue;
-                        }
-                        if shell_part_nonempty(part, "executableCode")
-                            || shell_part_nonempty(part, "codeExecutionResult")
-                        {
-                            tracing::debug!("dropped code-execution part (no tool support)");
-                        }
-                    }
-                }
-            }
-            if let Some(Value::String(finish)) = cand.get_mut("finishReason").map(Value::take) {
-                if !finish.is_empty() && !ends_with_unspecified(&finish) {
-                    out.push(Ev::Finish(finish));
+        // Reasoning: `reasoning_content` is the de-facto field name,
+        // `reasoning` the occasional variant.
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(Value::String(s)) = msg.get_mut(key).map(Value::take) {
+                if !s.is_empty() {
+                    out.push(Ev::Thought(s));
                 }
             }
         }
-    }
-
-    // usageMetadata: move the whole object out when it is a non-empty map.
-    if let Some(Value::Object(map)) = chunk.get_mut("usageMetadata").map(Value::take) {
-        if !map.is_empty() {
-            out.push(Ev::Usage(Value::Object(map)));
+        if let Some(Value::String(content)) = msg.get_mut("content").map(Value::take) {
+            if !content.is_empty() {
+                out.push(Ev::Text(content));
+            }
+        }
+        if let Some(Value::Array(calls)) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for call in calls {
+                let name = call
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let delta = call
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if !name.is_empty() || !delta.is_empty() {
+                    out.push(Ev::ToolCallDelta { name, delta });
+                }
+            }
         }
     }
 }
@@ -514,6 +398,10 @@ pub fn extract_from_chunk(chunk: &mut Value, out: &mut Vec<Ev>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn chunk(text: &str) -> String {
+        format!("data: {text}\n\n")
+    }
 
     #[tokio::test]
     async fn dropping_the_stream_aborts_the_reader_and_releases_the_response() {
@@ -524,9 +412,6 @@ mod tests {
         // so it cannot notice the gone client by itself.
         let (alive_tx, alive_rx) = tokio::sync::oneshot::channel::<()>();
         let (_tx, rx) = mpsc::channel::<Ev>(4);
-        // Stands in for a reader parked on an upstream body that keeps coming:
-        // it holds the oneshot sender, so the sender is dropped exactly when
-        // the task itself is dropped.
         let pump = tokio::spawn(async move {
             let _holds_upstream = alive_tx;
             std::future::pending::<()>().await;
@@ -545,13 +430,26 @@ mod tests {
     #[tokio::test]
     async fn sse_lines_parse_in_place() {
         let (tx, mut rx) = mpsc::channel::<Ev>(8);
-        let payload = r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#;
+        let payload = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
         let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
-            Bytes::from(format!(": comment\n\ndata: {payload}\n\ndata: [DONE]\n\n")),
+            Bytes::from(format!(": comment\n\n{}\n\ndata: [DONE]\n\n", chunk(payload))),
         )]);
         pump_sse_with_limit(stream, tx, 1024).await;
         assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "hi"));
         assert!(rx.recv().await.is_none(), "comment/[DONE] produce nothing");
+    }
+
+    #[tokio::test]
+    async fn final_line_without_newline_is_still_dispatched() {
+        // The last SSE line of a stream may arrive without a trailing newline;
+        // the spec dispatches the pending event at end of file.
+        let (tx, mut rx) = mpsc::channel::<Ev>(8);
+        let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}"),
+        )]);
+        pump_sse_with_limit(stream, tx, 1024).await;
+        assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "tail"));
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]
@@ -573,7 +471,7 @@ mod tests {
     async fn single_json_pump_parses_and_respects_the_cap() {
         // Split across chunks: streaming accumulation must reassemble and
         // parse the complete single-JSON body.
-        let body = r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#;
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
         let bytes = body.as_bytes();
         let (tx, mut rx) = mpsc::channel::<Ev>(8);
         let stream = futures_util::stream::iter(vec![
@@ -582,6 +480,7 @@ mod tests {
         ]);
         pump_single(stream, tx).await;
         assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "hi"));
+        assert!(matches!(rx.recv().await, Some(Ev::Finish("STOP"))));
         assert!(rx.recv().await.is_none());
     }
 
@@ -647,11 +546,7 @@ mod tests {
         // line walk must emit every event exactly once, in order.
         let (tx, mut rx) = mpsc::channel::<Ev>(128);
         let body: String = (0..50)
-            .map(|i| {
-                format!(
-                    "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{i}\"}}]}}}}]}}\n\n"
-                )
-            })
+            .map(|i| chunk(&format!(r#"{{"choices":[{{"delta":{{"content":"{i}"}}}}]}}"#)))
             .collect();
         let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
             Bytes::from(body),
@@ -673,10 +568,7 @@ mod tests {
         // TCP chunk separately, corrupting a multi-byte char cut by the chunk
         // boundary into U+FFFD. Brute force: cut the SSE body at EVERY byte
         // offset (inside "你" = 3 bytes and "😀" = 4 bytes included).
-        let body = format!(
-            "data: {}\n\n",
-            r#"{"candidates":[{"content":{"parts":[{"text":"你😀好"}]}}]}"#
-        );
+        let body = chunk(r#"{"choices":[{"delta":{"content":"你😀好"}}]}"#);
         let bytes = body.as_bytes().to_vec();
         for split in 1..bytes.len() {
             let (tx, mut rx) = mpsc::channel::<Ev>(8);
@@ -693,168 +585,71 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn multibyte_chars_survive_any_chunk_split_concat() {
-        // Same regression through the cookie channel's real extractor
-        // (batchGraphql wrapper -> extract_from_chunk).
-        let body =
-            r#"{"results":[{"data":{"candidates":[{"content":{"parts":[{"text":"你😀好"}]}}]}}]}"#;
-        let bytes = body.as_bytes().to_vec();
-        for split in 1..bytes.len() {
-            let (tx, mut rx) = mpsc::channel::<Ev>(8);
-            let stream = futures_util::stream::iter(vec![
-                Ok::<Bytes, std::convert::Infallible>(Bytes::copy_from_slice(&bytes[..split])),
-                Ok::<Bytes, std::convert::Infallible>(Bytes::copy_from_slice(&bytes[split..])),
-            ]);
-            pump_concat(stream, tx, cookie::cookie_extract).await;
-            match rx.recv().await {
-                Some(Ev::Text(t)) => assert_eq!(t, "你😀好", "split at byte {split}"),
-                other => panic!("split at byte {split}: expected text event, got {other:?}"),
-            }
-            assert!(rx.recv().await.is_none(), "split at byte {split}");
-        }
-    }
-
-    #[tokio::test]
-    async fn concat_pump_stops_at_a_real_finish_reason() {
-        // The cookie endpoint may keep the response open after the answer is
-        // complete. A real finishReason must end the pump immediately and
-        // drop the response instead of waiting for EOF.
-        let body = concat!(
-            r#"{"results":[{"data":{"candidates":[{"content":{"parts":[{"text":"a"}]},"finishReason":"STOP"}]}}]}"#,
-            r#"{"results":[{"data":{"candidates":[{"content":{"parts":[{"text":"late"}]}}]}}]}"#
-        );
-        let (tx, mut rx) = mpsc::channel::<Ev>(8);
-        let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
-            Bytes::from_static(body.as_bytes()),
-        )]);
-        pump_concat(stream, tx, cookie::cookie_extract).await;
-        assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "a"));
-        assert!(matches!(rx.recv().await, Some(Ev::Finish(f)) if f == "STOP"));
-        assert!(
-            rx.recv().await.is_none(),
-            "events after a real finishReason must not be read"
-        );
-    }
-
     #[test]
-    fn text_thought_and_finish_extracted() {
+    fn delta_chunk_extracts_content_reasoning_and_tool_calls() {
         let mut chunk = json!({
-            "candidates": [{
-                "content": { "role": "model", "parts": [
-                    { "text": "thinking out loud", "thought": true },
-                    { "text": "answer" }
-                ]},
-                "finishReason": "STOP"
-            }],
-            "usageMetadata": { "promptTokenCount": 1, "candidatesTokenCount": 2, "totalTokenCount": 3 }
-        });
-        let mut out = Vec::new();
-        extract_from_chunk(&mut chunk, &mut out);
-        assert!(matches!(&out[0], Ev::Thought(t) if t == "thinking out loud"));
-        assert!(matches!(&out[1], Ev::Text(t) if t == "answer"));
-        assert!(matches!(&out[2], Ev::Finish(f) if f == "STOP"));
-        assert!(matches!(&out[3], Ev::Usage(_)));
-    }
-
-    #[test]
-    fn unspecified_defaults_are_filtered() {
-        let mut chunk = json!({
-            "candidates": [{ "content": {"parts": [{"text": "x"}]}, "finishReason": "FINISH_REASON_UNSPECIFIED" }],
-            "promptFeedback": { "blockReason": "BLOCK_REASON_UNSPECIFIED" }
-        });
-        let mut out = Vec::new();
-        extract_from_chunk(&mut chunk, &mut out);
-        assert_eq!(out.len(), 1);
-        assert!(matches!(&out[0], Ev::Text(_)));
-    }
-
-    #[test]
-    fn thought_string_false_is_falsy_but_true_strings_accepted() {
-        let mut chunk = json!({
-            "candidates": [{ "content": { "parts": [
-                { "text": "a", "thought": "true" },
-                { "text": "b", "thought": "True" },
-                { "text": "c", "thought": "false" }
-            ]}}]
-        });
-        let mut out = Vec::new();
-        extract_from_chunk(&mut chunk, &mut out);
-        assert!(matches!(&out[0], Ev::Thought(_)));
-        assert!(matches!(&out[1], Ev::Thought(_)));
-        assert!(matches!(&out[2], Ev::Text(_)));
-    }
-
-    #[test]
-    fn function_call_and_code_parts_dropped() {
-        let mut chunk = json!({
-            "candidates": [{ "content": { "parts": [
-                { "functionCall": { "name": "f", "args": {} } },
-                { "executableCode": { "code": "x" } },
-                { "text": "keep" }
-            ]}}]
-        });
-        let mut out = Vec::new();
-        extract_from_chunk(&mut chunk, &mut out);
-        assert_eq!(out.len(), 1);
-        assert!(matches!(&out[0], Ev::Text(t) if t == "keep"));
-    }
-
-    #[test]
-    fn batchgraphql_proto3_shells_do_not_swallow_text() {
-        // Live shape (2026-08-30): every field present with an empty value.
-        // Text parts must survive; empty shells must not become drops/images.
-        let mut chunk = json!({
-            "candidates": [{ "content": { "role": "model", "parts": [
-                {
-                    "data": "text", "text": "PONG", "thought": false,
-                    "thoughtSignature": "",
-                    "inlineData": { "mimeType": "", "data": "" },
-                    "fileData": { "mimeType": "", "fileUri": "" },
-                    "functionCall": { "name": "", "args": "" }
+            "choices": [{
+                "delta": {
+                    "reasoning_content": "thinking",
+                    "tool_calls": [
+                        { "id": "call_1", "type": "function", "function": { "name": "aps_emit_x", "arguments": "{\"content\":\"On" } }
+                    ]
                 },
-                {
-                    "data": "text", "text": "-COOKIE", "thought": false,
-                    "thoughtSignature": "",
-                    "inlineData": { "mimeType": "", "data": "" },
-                    "fileData": { "mimeType": "", "fileUri": "" },
-                    "functionCall": { "name": "", "args": "" },
-                    "executableCode": { "code": "", "language": "" },
-                    "codeExecutionResult": { "outcome": "", "content": "" }
-                }
-            ]}, "finishReason": "FINISH_REASON_UNSPECIFIED" }],
-            "promptFeedback": {}
+                "index": 0
+            }]
         });
         let mut out = Vec::new();
-        extract_from_chunk(&mut chunk, &mut out);
-        assert_eq!(
-            out.len(),
-            2,
-            "exactly two text events, no drops/images: {out:?}"
-        );
-        assert!(matches!(&out[0], Ev::Text(t) if t == "PONG"));
-        assert!(matches!(&out[1], Ev::Text(t) if t == "-COOKIE"));
+        extract_oai(&mut chunk, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[0], Ev::Thought(t) if t == "thinking"));
+        assert!(matches!(&out[1], Ev::ToolCallDelta { name, delta } if name == "aps_emit_x" && delta == "{\"content\":\"On"));
+        // Arguments continuation frames carry the id only (no name).
+        let mut chunk = json!({
+            "choices": [{ "delta": { "tool_calls": [ { "id": "call_1", "function": { "arguments": "ce upon" } } ] }, "finish_reason": null }]
+        });
+        let mut out = Vec::new();
+        extract_oai(&mut chunk, &mut out);
+        assert!(matches!(&out[0], Ev::ToolCallDelta { name, delta } if name.is_empty() && delta == "ce upon"));
     }
 
     #[test]
-    fn blocked_with_message() {
+    fn non_streaming_message_extracts_like_a_delta() {
         let mut chunk = json!({
-            "promptFeedback": { "blockReason": "SAFETY", "blockReasonMessage": "blocked" }
+            "choices": [{
+                "message": { "role": "assistant", "content": "answer", "reasoning_content": "deep" },
+                "finish_reason": "length"
+            }],
+            "usage": { "prompt_tokens": 3, "completion_tokens": 10, "total_tokens": 13,
+                       "completion_tokens_details": { "reasoning_tokens": 4 } }
         });
         let mut out = Vec::new();
-        extract_from_chunk(&mut chunk, &mut out);
-        assert!(matches!(&out[0], Ev::Blocked(m) if m.contains("SAFETY") && m.contains("blocked")));
+        extract_oai(&mut chunk, &mut out);
+        assert_eq!(out.len(), 4);
+        assert!(matches!(&out[0], Ev::Usage(u) if u["promptTokenCount"] == 3
+            && u["candidatesTokenCount"] == 6 && u["thoughtsTokenCount"] == 4 && u["totalTokenCount"] == 13));
+        assert!(matches!(&out[1], Ev::Finish("MAX_TOKENS")));
+        assert!(matches!(&out[2], Ev::Thought(t) if t == "deep"));
+        assert!(matches!(&out[3], Ev::Text(t) if t == "answer"));
     }
 
     #[test]
-    fn image_part_extracted() {
+    fn finish_reason_mapping_and_usage_without_details() {
         let mut chunk = json!({
-            "candidates": [{ "content": { "parts": [
-                { "inlineData": { "mimeType": "image/png", "data": "AAA" } }
-            ]}}]
+            "choices": [{ "delta": {}, "finish_reason": "content_filter" }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3 }
         });
         let mut out = Vec::new();
-        extract_from_chunk(&mut chunk, &mut out);
-        assert!(matches!(&out[0], Ev::Image { mime, b64 } if mime == "image/png" && b64 == "AAA"));
+        extract_oai(&mut chunk, &mut out);
+        assert!(matches!(&out[0], Ev::Usage(u) if u["candidatesTokenCount"] == 2 && u.get("thoughtsTokenCount").is_none()));
+        assert!(matches!(&out[1], Ev::Finish("SAFETY")));
+        for (reason, want) in [("stop", "STOP"), ("tool_calls", "STOP"), ("length", "MAX_TOKENS")] {
+            assert_eq!(map_finish_reason(reason), want);
+        }
+        // The final usage-only chunk carries empty choices: usage alone.
+        let mut chunk = json!({ "choices": [], "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 } });
+        let mut out = Vec::new();
+        extract_oai(&mut chunk, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0], Ev::Usage(_)));
     }
 }

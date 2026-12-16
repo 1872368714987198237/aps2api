@@ -1,9 +1,9 @@
 [package]
 name = "aps2api"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.85"
-description = "Vertex Gemini 2api proxy: express + cookie dual upstream, OAI & Gemini native endpoints"
+description = "Vertex Gemini (express mode) 2api proxy: OAI & Gemini-native endpoints, tool-call bypass aliases"
 license = "MIT"
 
 # Dependency pinning discipline (spec appendix C.2): exact versions locked on
@@ -34,22 +34,10 @@ rustls = { version = "=0.23.43", default-features = false, features = [
     "aws_lc_rs",
 ] }
 webpki-roots = "=1.0.9"
-wreq = { version = "=0.16.1", features = [
-    "stream",
-    "socks",
-    "gzip",
-    "brotli",
-    "zstd",
-    "deflate",
-    "json",
-] }
-wreq-util = "=0.2.0"
 percent-encoding = "=2.3.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
 serde_yaml = "=0.9.34"
-sha1 = "=0.11.0"
-uuid = { version = "=1.26.0", features = ["v4"] }
 base64 = "=0.23.1"
 rand = "=0.10.2"
 tracing = "=0.1.44"

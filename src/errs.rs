@@ -2,7 +2,7 @@
 //!
 //! Priority order (§14.1): PROJECT first — "Permission denied on resource
 //! projects/xxx" also matches the AUTH keywords, and misclassifying it as an
-//! expired cookie sends users re-copying cookies forever (real-world trap).
+//! expired key sends users re-issuing keys forever (real-world trap).
 
 use crate::ir::{ErrorKind, UpstreamError};
 
@@ -61,7 +61,7 @@ pub fn classify(status: Option<u16>, message: &str) -> ErrorKind {
     if status == Some(429) || contains_any(&lower, &RATELIMIT_KEYWORDS) {
         return ErrorKind::RateLimit;
     }
-    // 3. Auth / cookie expired.
+    // 3. Auth / bad key.
     if matches!(status, Some(401) | Some(403)) || contains_any(&lower, &AUTH_KEYWORDS) {
         return ErrorKind::Auth;
     }
@@ -87,30 +87,21 @@ pub fn classify_error(status: Option<u16>, message: impl Into<String>) -> Upstre
         kind,
         status,
         message,
-        jar_refreshed_since_send: false,
     }
 }
 
-/// User-facing hint appended to the error message (spec §14.2, verbatim).
+/// User-facing hint appended to the error message (spec §14.2).
 pub fn user_hint(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::Auth => {
-            // Channel-neutral (2026-08-31 fix): both channels classify here —
-            // an express 401 is a bad express.api_key and must not send the
-            // user re-copying cookies. Check the key first, then the cookie
-            // guidance.
-            "\n\n💡 认证失败排查：① 走 express 通道时，请检查 config.yaml 中 \
-express.api_key 是否有效（新式 AQ.* 密钥，填错或失效都会 401/403）；\
-② 走 cookie 通道时，说明登录态整体失效——Cookie 通常较为持久（只要不退出登录/改密码/\
-被 Google 主动失效，可维持数周甚至更久），自动续期已尝试刷新仍失败，即非短期凭据滚动。\
-重新获取：电脑浏览器打开 console.cloud.google.com，F12 → Network，复制任意请求的 \
-Cookie 头，更新 config.yaml 的 cookie 字段后重启。"
+            "\n\n💡 认证失败排查：请检查 config.yaml 中 express.api_key 是否有效（新式 AQ.* 密钥，\
+填错或失效都会 401/403），以及 express.project_id 是否是该密钥所属的项目。"
         }
         ErrorKind::Project => {
-            "\n\n这看起来是**项目层面**的问题，不是 Cookie 失效，重取 Cookie 无用。请依次检查：\
-1) 控制台里的 Project ID 是否填对（要用你能在 Vertex AI Studio 里正常出文的那个项目）；\
+            "\n\n这看起来是**项目层面**的问题，不是密钥失效，换密钥无用。请依次检查：\
+1) 控制台里的 Project ID 是否填对；\
 2) 该项目是否已开启计费（这条接口要求计费账号，未开启会报 requires billing）；\
-3) 当前登录的 Google 账号对该项目是否有权限（换项目或换账号试试）。"
+3) 创建密钥的 Google 账号对该项目是否有权限（换项目或换账号试试）。"
         }
         _ => "",
     }
@@ -193,33 +184,6 @@ mod tests {
             classify(Some(500), "backend connection failed"),
             ErrorKind::Server
         );
-        for k in [
-            ErrorKind::RateLimit,
-            ErrorKind::Server,
-            ErrorKind::Transport,
-        ] {
-            assert!(UpstreamError {
-                kind: k,
-                status: None,
-                message: String::new(),
-                jar_refreshed_since_send: false,
-            }
-            .retryable());
-        }
-        for k in [
-            ErrorKind::Auth,
-            ErrorKind::Project,
-            ErrorKind::Invalid,
-            ErrorKind::NotFound,
-        ] {
-            assert!(!UpstreamError {
-                kind: k,
-                status: None,
-                message: String::new(),
-                jar_refreshed_since_send: false,
-            }
-            .retryable());
-        }
     }
 
     #[test]
@@ -233,10 +197,10 @@ mod tests {
 
     #[test]
     fn hints_present_for_auth_and_project_only() {
-        assert!(user_hint(ErrorKind::Auth).contains("console.cloud.google.com"));
+        assert!(user_hint(ErrorKind::Auth).contains("express.api_key"));
         assert!(user_hint(ErrorKind::Project).contains("项目层面"));
         assert!(user_hint(ErrorKind::RateLimit).is_empty());
         let err = classify_error(Some(403), "unauthenticated");
-        assert!(client_message(&err).contains("重新获取"));
+        assert!(client_message(&err).contains("认证失败排查"));
     }
 }

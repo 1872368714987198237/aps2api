@@ -7,53 +7,24 @@ port: 8080                          # listen port (must be > 1024 on Android/Ter
 
 # ============ Outbound proxy (commented out = direct connection) ============
 # socks5: "socks5://user:pass@host:port"   # embedded user:pass supported (authenticated SOCKS5).
-#                                          # Point this at a static residential exit and ALL upstream traffic
-#                                          # leaves from that IP regardless of the device's own network
-#                                          # (phone/Termux included — no extra VPN or chaining tools needed).
-#                                          # Plain "socks5://127.0.0.1:7890" (local chaining entry) and
-#                                          # socks5h:// are also accepted. Applies to both channels.
-# socks5_transit: "socks5://127.0.0.1:7890"  # optional chained egress: the first hop through the local
-#                                            # proxy client (clash/FlClash mixed or socks port), while
-#                                            # `socks5` stays the remote exit. aps2api dials the exit
-#                                            # THROUGH the local client via an in-process loopback bridge:
-#                                            # loopback never enters a TUN-mode VPN, so the chain works
-#                                            # even while the VPN is on. Requires `socks5` to be set.
+#                                          # All upstream traffic (and remote image fetches) leaves through it.
+#                                          # socks5h:// is also accepted. Applies to every upstream request.
 
-# ============ Express channel (Vertex Express API key) ============
+# ============ Express channel (Vertex AI in express mode) ============
 express:
-  api_key: ""                       # Vertex Express API key (applied via AI Studio Express mode)
+  api_key: ""                       # Vertex express-mode API key (the AQ.* kind)
   project_id: ""                    # GCP project ID the key belongs to (billing enabled)
-  location: "global"                # endpoint region; keep "global" (most Gemini models are only served
-                                    # from global; a bare model name gets routed to a region without the
-                                    # model and 404s — observed with gemini-2.5-pro -> asia-southeast1)
-
-# ============ Cookie channel (batchGraphql direct) ============
-cookie:
-  cookie: ""                        # full cookie string: on console.cloud.google.com run copy(document.cookie)
-  project_id: ""                    # project that works in Vertex AI Studio for this account
-  experiment_flags: ""              # experimentFlagsBinary — copy the whole batchGraphql request body field
-                                    # from DevTools (F12); relatively stable
-  auto_refresh: true                # cookie auto-refresh: harvest Set-Cookie rewrites from every response
-                                    # into a runtime jar (persisted to cookie.jar.yaml next to the binary) and
-                                    # retry once on auth failures when the jar rolled. false = frozen startup string
+  location: "global"                # keep "global": the OpenAI-compatible endpoint is location-pinned and
+                                    # most Gemini models are only served from global
 
 # ============ Thinking level ============
-# Forced thinking level: minimal | low | medium | high, empty = not forced.
+# Forced thinking level: minimal | low | medium | high | xhigh, empty = the model family's default.
+# A level the model does not have is clamped down (xhigh on gemini-4-argon -> high).
 # OAI endpoint: client thinking-intent fields are always stripped; the forced value is used
 # when set, otherwise the model-family default level applies.
-# Gemini endpoint: when set, overrides client thinkingConfig; when empty, the client's
-# generationConfig.thinkingConfig is passed through.
+# Gemini endpoint: when set, overrides the client's thinkingConfig; when empty, the client's
+# generationConfig.thinkingConfig is passed through (clamped to the model's legal levels).
 thinking_level: ""
-
-# ============ Bypass mode (fake streaming, express channel only) ============
-# When true, a `fake-streaming/express/<model>` alias is offered for every
-# model (e.g. fake-streaming/express/gemini-3.7-flash). A STREAMING request on
-# such an alias runs the upstream as a NON-streaming express call and plays the
-# complete answer back as one SSE burst, with `: keep-alive` heartbeats every
-# 3s during the silent wait so clients with a first-byte timeout do not melt
-# the connection. When false the aliases are absent from /v1/models and any
-# request carrying one is rejected.
-bypass: false
 
 # ============ Retry ============
 retry:

@@ -1,5 +1,5 @@
 //! Retry orchestration (spec §12): fixed/backoff waits, SSE keep-alive
-//! heartbeats during waits, first-response budget, and the never-retry-after-
+//! heartbeats during waits, first-response budgets, and the never-retry-after-
 //! emitting guard (enforced by the pipeline that owns the `emitted` flag).
 
 use std::time::Duration;
@@ -9,15 +9,17 @@ use tokio::sync::mpsc;
 
 use crate::config::RetryConfig;
 
-/// Request start -> first semantic event budget (§5.4). Shell bytes do not
-/// count; reaching the first event lifts the deadline for good.
+/// Request start -> first semantic event budget for a streaming request
+/// (§5.4). Shell bytes do not count; reaching the first event lifts the
+/// deadline for good.
 pub const FIRST_RESPONSE_BUDGET: Duration = Duration::from_secs(30);
 
-/// Bypass (fake-streaming) first-response budget (§9.5): the upstream runs
-/// NON-streaming, so its single JSON arrives only at completion — a legit
-/// generation can far exceed the 30s streaming budget. 300s bounds a hung
-/// upstream while heartbeats keep the SSE client alive.
-pub const BYPASS_FIRST_RESPONSE_BUDGET: Duration = Duration::from_secs(300);
+/// First-response budget for the two paths whose upstream is silent until the
+/// whole answer exists: non-streaming requests (the body arrives complete)
+/// and tool-call bypass streams (the argument string is only produced once
+/// thinking is over, and may still be delayed by a non-incremental delivery).
+/// 300s bounds a hung upstream while heartbeats keep the client alive.
+pub const LONG_RESPONSE_BUDGET: Duration = Duration::from_secs(300);
 
 pub(crate) const HEARTBEAT_EVERY: Duration = Duration::from_secs(3);
 pub(crate) const HEARTBEAT: &[u8] = b": keep-alive\n\n";
@@ -89,6 +91,12 @@ mod tests {
         let c = cfg("fixed", 2);
         assert_eq!(retry_delay(&c, 1), 2);
         assert_eq!(retry_delay(&c, 4), 2);
+    }
+
+    #[test]
+    fn budgets() {
+        assert_eq!(FIRST_RESPONSE_BUDGET, Duration::from_secs(30));
+        assert_eq!(LONG_RESPONSE_BUDGET, Duration::from_secs(300));
     }
 
     #[tokio::test]

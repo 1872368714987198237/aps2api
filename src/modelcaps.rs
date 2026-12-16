@@ -1,44 +1,26 @@
-//! Model capability profiles (spec §3).
+//! Model capability profiles (spec §3): thinking levels per model family,
+//! taken from the official "Supported thinking levels by model" table.
 //!
-//! Pure function `profile(model)` classifies a Gemini model name into a
-//! capability profile: thinking kind/levels/defaults, whether sampling
-//! params are deprecated, and whether the request must end with a user turn.
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThinkingKind {
-    /// 3.x+: `thinkingConfig.thinkingLevel` (LOW/HIGH/...).
-    Level,
-    /// 2.5: `thinkingConfig.thinkingBudget` (token budget).
-    Budget,
-    /// Older: no thinkingConfig at all.
-    None,
-}
+//! Only thinking-level models (Gemini 3 and later) are supported; the older
+//! budget (2.5) and no-thinking (pre-2.5) families are not adapted on
+//! purpose. Unknown names are conservatively treated as Gemini 3.0.
 
 #[derive(Debug, Clone)]
 pub struct Profile {
-    pub thinking: ThinkingKind,
-    /// Legal levels ascending; only meaningful when thinking == Level.
+    /// Legal levels ascending; only meaningful for thinking-level models.
     pub levels: Vec<&'static str>,
-    /// Family default level (thinking == Level) or budget sentinel note.
+    /// Family default level.
     pub default_level: String,
+    /// Sampling parameters (temperature / topP) are rejected by this family.
     pub sampling_deprecated: bool,
-    /// 3.x rejects requests ending with a model turn.
-    pub requires_user_last_turn: bool,
-    /// Budget family fields (thinking == Budget); -1 default = dynamic.
-    /// min/max are informational for now — v1 always sends the family default
-    /// budget (spec §8.3: forced levels do not apply to budget families).
-    #[allow(dead_code)]
-    pub budget_min: i32,
-    #[allow(dead_code)]
-    pub budget_max: i32,
-    pub budget_default: i32,
 }
 
 /// Known display suffixes stripped before family parsing (spec §3.1).
 const SUFFIXES: [&str; 5] = ["-search", "-1k", "-2k", "-4k", "-512"];
 
-/// The full clamp ladder, low → high (spec §3.3).
-pub const LADDER: [&str; 4] = ["minimal", "low", "medium", "high"];
+/// The full clamp ladder, low → high (spec §3.3). `xhigh` exists on Gemini 4
+/// Neon / Hydrogen only.
+pub const LADDER: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 
 fn strip_suffixes(name: &str) -> String {
     let mut cur = name.to_string();
@@ -104,63 +86,39 @@ pub fn profile(model: &str) -> Profile {
     let (major, minor) = family(model);
     let is_pro = lower.contains("pro");
     let is_flash_lite = lower.contains("flash-lite");
+    let is_cyber = lower.contains("cyber");
+    let takes_xhigh = lower.contains("neon") || lower.contains("hydrogen");
 
-    if major >= 3 {
-        let supports_minimal = !is_pro && (major < 3 || (major == 3 && minor <= 6));
+    let (levels, default_level, sampling_deprecated) = if major >= 4 {
+        // Gemini 4: no MINIMAL anywhere; XHIGH only on Neon / Hydrogen.
+        // Cyber variants default to HIGH, the rest to MEDIUM.
+        let mut levels: Vec<&'static str> = vec!["low", "medium", "high"];
+        if takes_xhigh {
+            levels.push("xhigh");
+        }
+        let default_level = if is_cyber || takes_xhigh { "high" } else { "medium" };
+        (levels, default_level.to_string(), true)
+    } else {
+        let supports_minimal = !is_pro && minor < 7;
         let mut levels: Vec<&'static str> = vec!["low", "medium", "high"];
         if supports_minimal {
             levels.insert(0, "minimal");
         }
-        let default_level = if is_pro {
-            "high".to_string()
-        } else if is_flash_lite && supports_minimal {
-            "minimal".to_string()
+        let default_level = if is_pro || minor == 0 {
+            "high"
+        } else if is_flash_lite {
+            "minimal"
         } else {
-            "medium".to_string()
+            "medium"
         };
         let sampling_deprecated =
-            major >= 4 || (major == 3 && minor >= 6) || (major == 3 && minor == 5 && is_flash_lite);
-        Profile {
-            thinking: ThinkingKind::Level,
-            levels,
-            default_level,
-            sampling_deprecated,
-            requires_user_last_turn: true,
-            budget_min: 0,
-            budget_max: 0,
-            budget_default: 0,
-        }
-    } else if major == 2 && minor >= 5 {
-        // Budget family (spec §3.2): pro 128..32768 (0 not allowed);
-        // flash-lite 512..24576 (0 allowed); flash 0..24576 (0 allowed).
-        let (budget_min, budget_max, budget_default) = if is_pro {
-            (128, 32768, -1)
-        } else if is_flash_lite {
-            (512, 24576, 0)
-        } else {
-            (0, 24576, 0)
-        };
-        Profile {
-            thinking: ThinkingKind::Budget,
-            levels: vec![],
-            default_level: budget_default.to_string(),
-            sampling_deprecated: false,
-            requires_user_last_turn: false,
-            budget_min,
-            budget_max,
-            budget_default,
-        }
-    } else {
-        Profile {
-            thinking: ThinkingKind::None,
-            levels: vec![],
-            default_level: String::new(),
-            sampling_deprecated: false,
-            requires_user_last_turn: false,
-            budget_min: 0,
-            budget_max: 0,
-            budget_default: 0,
-        }
+            (minor >= 6) || (minor == 5 && is_flash_lite);
+        (levels, default_level.to_string(), sampling_deprecated)
+    };
+    Profile {
+        levels,
+        default_level,
+        sampling_deprecated,
     }
 }
 
@@ -203,23 +161,17 @@ mod tests {
     #[test]
     fn gemini_3_1_pro() {
         let p = profile("gemini-3.1-pro");
-        assert_eq!(p.thinking, ThinkingKind::Level);
         assert_eq!(level_levels(&p), ["low", "medium", "high"]);
         assert_eq!(p.default_level, "high");
         assert!(!p.sampling_deprecated);
-        assert!(p.requires_user_last_turn);
     }
 
     #[test]
     fn gemini_3_1_pro_preview() {
-        // Live model name (user-verified 2026-08-30): preview suffix must not
-        // affect family parsing; pro defaults stay.
+        // Preview suffix must not affect family parsing.
         let p = profile("gemini-3.1-pro-preview");
-        assert_eq!(p.thinking, ThinkingKind::Level);
-        assert_eq!(level_levels(&p), ["low", "medium", "high"]);
         assert_eq!(p.default_level, "high");
-        assert!(!p.sampling_deprecated);
-        assert!(p.requires_user_last_turn);
+        assert_eq!(level_levels(&p), ["low", "medium", "high"]);
     }
 
     #[test]
@@ -228,60 +180,63 @@ mod tests {
         assert_eq!(level_levels(&p), ["minimal", "low", "medium", "high"]);
         assert_eq!(p.default_level, "medium");
         assert!(p.sampling_deprecated);
-        assert!(p.requires_user_last_turn);
     }
 
     #[test]
-    fn gemini_3_7_flash() {
-        let p = profile("gemini-3.7-flash");
-        assert_eq!(level_levels(&p), ["low", "medium", "high"]);
-        assert_eq!(p.default_level, "medium");
+    fn gemini_3_7_and_3_8_flash_have_no_minimal() {
+        for name in ["gemini-3.7-flash", "gemini-3.8-flash"] {
+            let p = profile(name);
+            assert_eq!(level_levels(&p), ["low", "medium", "high"], "{name}");
+            assert_eq!(p.default_level, "medium", "{name}");
+            assert!(p.sampling_deprecated, "{name}");
+        }
+    }
+
+    #[test]
+    fn gemini_3_5_flash_lite_defaults_to_minimal() {
+        let p = profile("gemini-3.5-flash-lite");
+        assert_eq!(p.default_level, "minimal");
         assert!(p.sampling_deprecated);
-        assert!(p.requires_user_last_turn);
     }
 
     #[test]
-    fn gemini_2_5_pro_budget() {
-        let p = profile("gemini-2.5-pro");
-        assert_eq!(p.thinking, ThinkingKind::Budget);
-        assert_eq!(p.budget_min, 128);
-        assert_eq!(p.budget_max, 32768);
-        assert_eq!(p.budget_default, -1);
-        assert!(!p.requires_user_last_turn);
-        assert!(!p.sampling_deprecated);
+    fn gemini_4_argon_and_carbon_have_no_xhigh() {
+        for name in ["gemini-4-argon", "gemini-4-carbon"] {
+            let p = profile(name);
+            assert_eq!(level_levels(&p), ["low", "medium", "high"], "{name}");
+            assert_eq!(p.default_level, "medium", "{name}");
+            assert!(p.sampling_deprecated, "{name}");
+        }
     }
 
     #[test]
-    fn gemini_2_5_flash_budget() {
-        let p = profile("gemini-2.5-flash");
-        assert_eq!(p.thinking, ThinkingKind::Budget);
-        assert_eq!(p.budget_min, 0);
-        assert_eq!(p.budget_max, 24576);
-        assert_eq!(p.budget_default, 0);
+    fn gemini_4_neon_and_hydrogen_take_xhigh() {
+        for name in ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-neon-cyber"] {
+            let p = profile(name);
+            assert_eq!(level_levels(&p), ["low", "medium", "high", "xhigh"], "{name}");
+            assert_eq!(p.default_level, "high", "{name}");
+        }
+    }
+
+    #[test]
+    fn cyber_variants_default_to_high() {
+        assert_eq!(profile("gemini-4-carbon-cyber").default_level, "high");
+        assert_eq!(profile("gemini-4-argon-cyber-permissive").default_level, "high");
     }
 
     #[test]
     fn unknown_model_conservative_3_0() {
-        let p = profile("gemini-future-ultra");
-        assert_eq!(p.thinking, ThinkingKind::Level);
-        assert!(p.requires_user_last_turn);
-        // Unknown = treated as 3.0 (major 3, minor 0).
-        assert_eq!(level_levels(&p), ["minimal", "low", "medium", "high"]);
-    }
-
-    #[test]
-    fn non_gemini_conservative_3_0() {
         let p = profile("totally-unknown");
-        assert_eq!(p.thinking, ThinkingKind::Level);
-        assert!(p.requires_user_last_turn);
+        assert_eq!(p.default_level, "high");
+        assert_eq!(level_levels(&p), ["minimal", "low", "medium", "high"]);
     }
 
     #[test]
     fn suffixes_stripped_before_family_parse() {
         assert_eq!(family("gemini-3.1-pro-search"), (3, 1));
-        assert_eq!(family("gemini-2.5-flash-1k"), (2, 5));
         assert_eq!(family("gemini-3.7-flash-think-high"), (3, 7));
         assert_eq!(family("GEMINI-3.6-Flash"), (3, 6));
+        assert_eq!(family("gemini-4-argon"), (4, 0));
     }
 
     #[test]
@@ -294,17 +249,19 @@ mod tests {
     }
 
     #[test]
-    fn clamp_with_minimal_set() {
-        let levels = ["minimal", "low", "medium", "high"];
-        assert_eq!(clamp_level("minimal", &levels), "minimal");
-        assert_eq!(clamp_level("high", &levels), "high");
+    fn clamp_xhigh_onto_argon_and_neon() {
+        let argon = ["low", "medium", "high"];
+        assert_eq!(clamp_level("xhigh", &argon), "high");
+        let neon = ["low", "medium", "high", "xhigh"];
+        assert_eq!(clamp_level("xhigh", &neon), "xhigh");
+        assert_eq!(clamp_level("x-high", &neon), "xhigh");
+        assert_eq!(clamp_level("minimal", &neon), "low"); // no MINIMAL on Gemini 4
     }
 
     #[test]
     fn clamp_unknown_word_treated_as_highest_then_down() {
         let levels = ["minimal", "low", "medium", "high"];
         assert_eq!(clamp_level("med", &levels), "high");
-        assert_eq!(clamp_level("ultra", &levels), "high");
         // 3.7-style set (no minimal): unknown words clamp down to high as well.
         let levels37 = ["low", "medium", "high"];
         assert_eq!(clamp_level("minimal", &levels37), "low");

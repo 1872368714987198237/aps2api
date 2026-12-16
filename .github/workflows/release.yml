@@ -55,11 +55,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install BoringSSL build dependencies (linux)
+      - name: Install native build dependencies (linux)
         if: ${{ runner.os == 'Linux' && !matrix.android }}
         run: sudo apt-get update && sudo apt-get install -y cmake perl nasm libclang-dev
 
-      - name: Install BoringSSL build dependencies (android)
+      - name: Install native build dependencies (android)
         if: matrix.android
         run: sudo apt-get update && sudo apt-get install -y cmake perl ninja-build libclang-dev
 

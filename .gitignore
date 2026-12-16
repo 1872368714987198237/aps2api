@@ -1,32 +1,19 @@
-# Rust 构建产物
+# Rust build output
 /target/
 
-# 真实配置（含密钥，绝不入库；仓库只保留 config.example.yaml）
+# Real configuration (holds keys, never committed; only config.example.yaml is)
 config.yaml
 
-# 逆向协议材料与 AI 守则——公开仓库永不入库（AGENTS.md 顶部「推送红线」，别移除这些条目）
+# Reverse-engineered protocol material and AI guardrails — never committed
+# (AGENTS.md "push red lines"; do not remove these entries)
 AGENTS.md
 CLAUDE.md
 docs/
 
-# 日志与临时文件
+# Logs and temporary files
 *.log
 *.tmp
-msvc-dev.cmd
-vs-fix.cmd
 
-# 本地规范副本（根目录旧备份；真实规范在 gitignored docs/ 下）
-RUST_2API_DEV_DOC.md
-
-# 本地解压的 Release 产物（含拷入的真实 config.yaml 与 exe，永不入库）
+# Locally unpacked release archives (a real config.yaml may have been copied
+# in; never committed)
 /aps2api-v*/
-
-# cookie jar (runtime-rolled cookie values, spec 7.4; real credentials, never commit)
-cookie.jar.yaml
-
-# 抓取的凭据与本地工具（推送红线：真实凭据/抓包材料永不入库）
-cookies.jsonl
-cookie_string.txt
-get_cookies.py
-proxy-node.md
-__pycache__/

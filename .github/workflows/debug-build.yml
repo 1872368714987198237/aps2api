@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install BoringSSL build dependencies
+      - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake perl nasm libclang-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install BoringSSL build dependencies
+      - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake perl ninja-build libclang-dev
       - name: Set up NDK
         uses: nttld/setup-ndk@v1

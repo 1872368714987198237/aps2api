@@ -4,13 +4,13 @@
 
 use serde_json::{Map, Value};
 
-use crate::ir::{split_model_name, ApiError, Ir};
+use crate::bypass::SKIP_SIGNATURE;
+use crate::ir::{ApiError, Ir};
 
 pub fn parse(model_in_path: &str, stream: bool, body: &Value) -> Result<Ir, ApiError> {
-    let (name, forced, bypass) = split_model_name(model_in_path);
-    let mut ir = Ir::new(name, stream);
-    ir.forced_channel = forced;
-    ir.bypass = bypass;
+    // The model name keeps its routing prefix (`bypass-<model>`): the
+    // handler resolves it through `router::resolve`.
+    let mut ir = Ir::new(model_in_path.to_string(), stream);
 
     // ---- contents ----
     let contents = body
@@ -58,10 +58,20 @@ pub fn parse(model_in_path: &str, stream: bool, body: &Value) -> Result<Ir, ApiE
                         continue;
                     }
                 }
-                // `thought`/`thoughtSignature` keys have no semantics without
-                // tool round-trips — stripped (spec §10.2).
+                // Thought parts are the model's private reasoning from an
+                // earlier turn: the gateway replays neither thoughts nor
+                // signatures (all-or-nothing per the upstream docs), so the
+                // part goes; a plain `thought: false` flag is just dropped.
+                if m.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
                 m.remove("thought");
-                m.remove("thoughtSignature");
+                // A signature on a replayed part can never be validated by
+                // this gateway (the real one is not held): swap in the
+                // official skip-sentinel rather than forward or drop it.
+                if m.get("thoughtSignature").is_some_and(Value::is_string) {
+                    m.insert("thoughtSignature".into(), Value::String(SKIP_SIGNATURE.to_string()));
+                }
                 // An empty part (no keys beyond those) is skipped.
                 if m.is_empty() {
                     continue;
@@ -196,16 +206,33 @@ mod tests {
                 { "role": "user", "parts": [ { "functionResponse": { "name": "f" } } ] }
             ]
         });
-        let ir = parse("gemini-3.1-pro", false, &body).unwrap();
-        assert_eq!(ir.contents.len(), 2); // empty final turn dropped
+        let ir = parse("gemini-4-argon", false, &body).unwrap();
+        assert_eq!(ir.contents.len(), 1); // the model turn holds nothing but dropped parts
         let parts0 = ir.contents[0]["parts"].as_array().unwrap();
         assert_eq!(parts0.len(), 2);
         assert_eq!(parts0[1]["inlineData"]["mimeType"], "image/png");
         assert_eq!(parts0[1]["inlineData"]["data"], "AA");
-        let parts1 = ir.contents[1]["parts"].as_array().unwrap();
-        assert_eq!(parts1.len(), 1);
-        assert!(parts1[0].get("thought").is_none());
-        assert!(parts1[0].get("thoughtSignature").is_none());
+    }
+
+    #[test]
+    fn thought_parts_are_dropped_and_signatures_become_the_sentinel() {
+        let body = json!({
+            "contents": [
+                { "role": "model", "parts": [
+                    { "text": "private reasoning", "thought": true, "thoughtSignature": "real" },
+                    { "text": "visible", "thought": false, "thoughtSignature": "real" },
+                    { "text": "unsigned", "thought": false }
+                ]}
+            ]
+        });
+        let ir = parse("gemini-4-argon", false, &body).unwrap();
+        let parts = ir.contents[0]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], "visible");
+        assert!(parts[0].get("thought").is_none());
+        assert_eq!(parts[0]["thoughtSignature"], SKIP_SIGNATURE);
+        assert_eq!(parts[1]["text"], "unsigned");
+        assert!(parts[1].get("thoughtSignature").is_none());
     }
 
     #[test]
@@ -247,11 +274,12 @@ mod tests {
     }
 
     #[test]
-    fn channel_prefix_parsed() {
+    fn routing_prefix_is_kept_for_the_handler() {
         let body = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }] });
-        let ir = parse("cookie/gemini-3.6-flash", true, &body).unwrap();
-        assert_eq!(ir.model, "gemini-3.6-flash");
-        assert_eq!(ir.forced_channel, Some(crate::ir::Channel::Cookie));
+        let ir = parse("bypass-gemini-4-argon", true, &body).unwrap();
+        assert_eq!(ir.model, "bypass-gemini-4-argon");
+        assert!(!ir.bypass, "the handler resolves routing through router::resolve");
+        assert!(ir.stream);
     }
 
     #[test]

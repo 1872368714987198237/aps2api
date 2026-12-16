@@ -1,50 +1,19 @@
 //! Internal representation (ir): a Gemini-shaped payload plus request meta.
-//! Both client-facing ports (OAI / Gemini) parse into this shape; both
-//! upstream channels consume it after applying the §8 rewrite rules.
+//! Both client-facing ports (OAI / Gemini) parse into this shape; the rewrite
+//! layer turns it into the upstream OpenAI-compatible request (§8).
 
 use serde_json::Value;
 
-/// Which upstream channel a request is forced to (model-name prefix), or the
-/// resolved default when no prefix was given (spec §2.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Channel {
-    Express,
-    Cookie,
-}
-
-/// Channel name prefixes (spec §2.2): `express/...` and `cookie/...` force a
-/// channel; `fake-streaming/express/...` (bypass / fake streaming, §9.5)
-/// forces express AND flags the request for the bypass pipeline. The prefix
-/// is stripped before any other model handling. Any OTHER `fake-streaming/...`
-/// shape keeps its full name (bypass = false) so the dispatch gate can reject
-/// it with a precise message (the cookie upstream has no non-streaming
-/// endpoint to fake-stream onto).
-pub const FAKE_STREAMING_PREFIX: &str = "fake-streaming/";
-const FAKE_STREAMING_EXPRESS: &str = "fake-streaming/express/";
-
-pub fn split_model_name(model: &str) -> (String, Option<Channel>, bool) {
-    if let Some(rest) = model.strip_prefix(FAKE_STREAMING_EXPRESS) {
-        (rest.to_string(), Some(Channel::Express), true)
-    } else if let Some(rest) = model.strip_prefix("express/") {
-        (rest.to_string(), Some(Channel::Express), false)
-    } else if let Some(rest) = model.strip_prefix("cookie/") {
-        (rest.to_string(), Some(Channel::Cookie), false)
-    } else {
-        (model.to_string(), None, false)
-    }
-}
-
 /// Parsed, normalized client request (pre-rewrite; §8 cleaning happens in the
-/// channel layer right before serialization).
+/// rewrite layer right before serialization).
 #[derive(Debug, Clone)]
 pub struct Ir {
-    /// Model name with any channel/bypass prefix stripped (display name).
+    /// Requested model name, routing prefix included. The handler resolves it
+    /// through `router::resolve` and overwrites it with the listed name.
     pub model: String,
-    /// Some(...) when the model name carried an express//cookie/ prefix.
-    pub forced_channel: Option<Channel>,
-    /// True when the name carried the `fake-streaming/express/` bypass prefix
-    /// (spec §9.5): streaming requests run the upstream non-streaming and
-    /// replay the complete answer over a heartbeat-bridged SSE stream.
+    /// True when the request was routed to the tool-call bypass variant
+    /// (`bypass-<model>`): the pipeline injects the transport tool and turns
+    /// its `content` argument back into text (bypass.rs).
     pub bypass: bool,
     pub stream: bool,
     /// Gemini content objects: {"role": "user"|"model", "parts": [...]}.
@@ -54,8 +23,6 @@ pub struct Ir {
     /// Client-provided sampling knobs (camelCase, cleaned of forbidden keys);
     /// the §8.2 whitelist is enforced at rewrite time.
     pub generation_config: Value,
-    /// Prefill text detected by `prefill::apply_request` (empty = none).
-    pub prefill: String,
     /// OAI stream_options.include_usage (Gemini port always leaves false;
     /// usage is part of the native protocol there).
     pub include_usage: bool,
@@ -65,50 +32,12 @@ impl Ir {
     pub fn new(model: String, stream: bool) -> Self {
         Ir {
             model,
-            forced_channel: None,
             bypass: false,
             stream,
             contents: Vec::new(),
             system: None,
             generation_config: serde_json::Map::new().into(),
-            prefill: String::new(),
             include_usage: false,
-        }
-    }
-
-    /// Dispatch gate (spec §9.5): a request naming any `fake-streaming/...`
-    /// model is rejected when bypass is disabled or when the alias does not
-    /// target the express channel. `None` = proceed.
-    pub fn bypass_violation(&self, bypass_enabled: bool) -> Option<String> {
-        if !self.bypass && !self.model.starts_with(FAKE_STREAMING_PREFIX) {
-            return None;
-        }
-        if !bypass_enabled {
-            return Some(
-                "bypass mode is disabled: set `bypass: true` in config.yaml to enable \
-                 the fake-streaming model aliases"
-                    .into(),
-            );
-        }
-        if !self.bypass {
-            return Some(
-                "fake-streaming aliases support the express channel only (the cookie \
-                 upstream has no non-streaming endpoint); use \
-                 `fake-streaming/express/<model>`"
-                    .into(),
-            );
-        }
-        None
-    }
-
-    /// Resolve the channel to use: explicit prefix wins, otherwise express
-    /// when configured, else cookie (spec §2.2).
-    pub fn resolve_channel(&self, express_enabled: bool, cookie_enabled: bool) -> Option<Channel> {
-        match self.forced_channel {
-            Some(c) => Some(c),
-            None if express_enabled => Some(Channel::Express),
-            None if cookie_enabled => Some(Channel::Cookie),
-            None => None,
         }
     }
 }
@@ -135,7 +64,7 @@ impl ApiError {
 pub enum ErrorKind {
     /// Retryable: 429/5xx/quota keywords.
     RateLimit,
-    /// Cookie expired / permission denied (not retryable).
+    /// Bad API key / permission denied (not retryable).
     Auth,
     /// Project-level problem (billing/permission; not retryable).
     Project,
@@ -152,12 +81,6 @@ pub struct UpstreamError {
     /// Upstream HTTP status when known (retries exhausted -> pass through).
     pub status: Option<u16>,
     pub message: String,
-    /// Cookie auto-refresh self-heal hint (spec §7.4): true when the cookie
-    /// jar rolled (Set-Cookie rewrites merged) after the failed request was
-    /// sent — the credentials that request used are stale, so one retry with
-    /// the fresh jar is likely to succeed. Set by the cookie channel on AUTH
-    /// failures; consumed by the pipeline's one-shot self-heal retry.
-    pub jar_refreshed_since_send: bool,
 }
 
 impl UpstreamError {
@@ -171,7 +94,7 @@ impl UpstreamError {
     }
 }
 
-/// Unified internal event stream: both channels parse upstream bytes into
+/// Unified internal event stream: the upstream pump parses responses into
 /// these; both ports format them for the client (spec §4).
 #[derive(Debug, Clone)]
 pub enum Ev {
@@ -181,12 +104,21 @@ pub enum Ev {
         mime: String,
         b64: String,
     },
-    /// Raw finishReason, `*_UNSPECIFIED` already filtered.
-    Finish(String),
-    /// usageMetadata (may be absent from some chunks).
+    /// `tool_calls[].function.arguments` increment — the COMPLETE argument
+    /// string on the non-streaming path and on a stream that delivers the call
+    /// in one piece, a fragment on a `stream_function_call_arguments` stream.
+    /// `name` is only set on the first increment of a call. Only the bypass
+    /// extractor consumes these (bypass.rs); the pipeline drops them
+    /// everywhere else.
+    ToolCallDelta {
+        name: String,
+        delta: String,
+    },
+    /// Normalized finishReason (MAX_TOKENS / SAFETY / STOP).
+    Finish(&'static str),
+    /// usageMetadata in the Gemini shape (promptTokenCount / candidatesTokenCount
+    /// / thoughtsTokenCount / totalTokenCount); may be absent.
     Usage(Value),
-    /// promptFeedback.blockReason, `*_UNSPECIFIED` already filtered.
-    Blocked(String),
     Error(UpstreamError),
 }
 
@@ -195,48 +127,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channel_prefixes_split() {
-        assert_eq!(
-            split_model_name("express/gem"),
-            ("gem".to_string(), Some(Channel::Express), false)
-        );
-        assert_eq!(
-            split_model_name("cookie/gem"),
-            ("gem".to_string(), Some(Channel::Cookie), false)
-        );
-        assert_eq!(split_model_name("gem"), ("gem".to_string(), None, false));
+    fn retryable_kinds() {
+        for k in [
+            ErrorKind::RateLimit,
+            ErrorKind::Server,
+            ErrorKind::Transport,
+        ] {
+            assert!(UpstreamError {
+                kind: k,
+                status: None,
+                message: String::new(),
+            }
+            .retryable());
+        }
+        for k in [
+            ErrorKind::Auth,
+            ErrorKind::Project,
+            ErrorKind::Invalid,
+            ErrorKind::NotFound,
+        ] {
+            assert!(!UpstreamError {
+                kind: k,
+                status: None,
+                message: String::new(),
+            }
+            .retryable());
+        }
     }
 
     #[test]
-    fn fake_streaming_express_flagged_and_stripped() {
-        let (name, ch, bypass) = split_model_name("fake-streaming/express/gemini-3.7-flash");
-        assert_eq!(name, "gemini-3.7-flash");
-        assert_eq!(ch, Some(Channel::Express));
-        assert!(bypass);
-    }
-
-    #[test]
-    fn other_fake_streaming_shapes_stay_untouched_for_the_gate() {
-        // Not the express form: name kept whole, gate decides the rejection.
-        let (name, ch, bypass) = split_model_name("fake-streaming/cookie/gem");
-        assert_eq!(name, "fake-streaming/cookie/gem");
-        assert_eq!(ch, None);
-        assert!(!bypass);
-        let ir = Ir::new(name, true);
-        assert!(ir.bypass_violation(true).is_some());
-        assert!(ir.bypass_violation(false).is_some());
-    }
-
-    #[test]
-    fn bypass_gate_rejects_only_alias_requests() {
-        // Valid bypass alias: passes when enabled, rejected when disabled.
-        let mut ir = Ir::new("gemini-3.7-flash".into(), true);
-        ir.bypass = true;
-        assert!(ir.bypass_violation(true).is_none());
-        assert!(ir.bypass_violation(false).is_some());
-        // Plain requests never trip the gate, whatever the switch says.
-        let plain = Ir::new("gemini-3.7-flash".into(), false);
-        assert!(plain.bypass_violation(true).is_none());
-        assert!(plain.bypass_violation(false).is_none());
+    fn new_ir_defaults() {
+        let ir = Ir::new("bypass-gemini-4-argon".into(), true);
+        assert!(ir.stream);
+        assert!(!ir.bypass, "routing is resolved by the handler, not at parse");
+        assert!(ir.model.contains("bypass-"));
+        assert!(ir.contents.is_empty());
     }
 }

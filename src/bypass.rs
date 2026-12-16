@@ -1031,8 +1031,8 @@ mod tests {
         );
         // Overlap under the minimum: appended whole (conservative, never lost).
         assert_eq!(
-            collapse("of the story, folks", "the end of the story").0,
-            "of the story, folks"
+            collapse("the story, folks", "and the story"),
+            ("the story, folks".into(), "and the story".into())
         );
         // Multibyte content: the delta boundary is a char boundary.
         assert_eq!(collapse("你😀好", "你😀"), ("好".into(), "你😀好".into()));
@@ -1052,7 +1052,8 @@ mod tests {
         // args as a JSON string holding fenced, truncated JSON.
         let mut x = Extractor::new(&plan, false);
         x.note_call();
-        x.feed_args(r#""```json{\"content\":\"deep \"thought\" here\"}"#);
+        let inner = "```json{\"content\":\"deep \"thought\" here\"}";
+        x.feed_args(&serde_json::to_string(&inner).unwrap());
         assert_eq!(x.finish(), "deep \"thought\" here");
 
         // Unknown single string field.

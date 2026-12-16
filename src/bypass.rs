@@ -846,7 +846,10 @@ mod tests {
 
         // Fenced + different key + unterminated string.
         let mut x = Extractor::new(&plan);
-        assert_eq!(x.feed_delta("```json\n{\"answer\": \"deep \"thought\" here"), "");
+        assert_eq!(
+            x.feed_delta("```json\n{\"answer\": \"deep \"thought\" here"),
+            ""
+        );
         assert_eq!(x.flush(), "deep \"thought\" here");
         assert_eq!(x.content(), "deep \"thought\" here");
 

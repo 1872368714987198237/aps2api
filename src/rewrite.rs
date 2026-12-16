@@ -227,7 +227,10 @@ pub fn build_request(ir: &mut Ir, port: PortKind, forced_level: &str, profile: &
     }
 
     // ---- thinkingConfig matrix (§8.3) ----
-    let mut thinking = match (port == PortKind::Gemini && forced_level.is_empty(), client.get("thinkingConfig")) {
+    let mut thinking = match (
+        port == PortKind::Gemini && forced_level.is_empty(),
+        client.get("thinkingConfig"),
+    ) {
         (true, Some(Value::Object(tc))) => snake_thinking(tc, profile),
         _ => {
             let mut m = Map::new();
@@ -240,7 +243,10 @@ pub fn build_request(ir: &mut Ir, port: PortKind, forced_level: &str, profile: &
         }
     };
     if thinking.is_empty() {
-        thinking.insert("thinking_level".into(), json!(profile.default_level.to_uppercase()));
+        thinking.insert(
+            "thinking_level".into(),
+            json!(profile.default_level.to_uppercase()),
+        );
     }
 
     // ---- assemble ----
@@ -286,9 +292,22 @@ mod tests {
             "stopSequences": ["END"]
         });
         let mut ir = ir_for("gemini-3.1-pro", gc);
-        let p = build_request(&mut ir, PortKind::Oai, "", &modelcaps::profile("gemini-3.1-pro"));
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "",
+            &modelcaps::profile("gemini-3.1-pro"),
+        );
         assert_eq!(p["temperature"], 0.7);
-        for key in ["top_k", "max_tokens", "maxOutputTokens", "presence_penalty", "frequency_penalty", "tools", "tool_choice"] {
+        for key in [
+            "top_k",
+            "max_tokens",
+            "maxOutputTokens",
+            "presence_penalty",
+            "frequency_penalty",
+            "tools",
+            "tool_choice",
+        ] {
             assert!(p.get(key).is_none(), "{key}");
         }
         assert_eq!(p["stop"], json!(["END"]));
@@ -299,8 +318,16 @@ mod tests {
 
     #[test]
     fn sampling_deprecated_model_strips_temperature_and_topp() {
-        let mut ir = ir_for("gemini-3.6-flash", json!({ "temperature": 0.7, "topP": 0.9 }));
-        let p = build_request(&mut ir, PortKind::Oai, "", &modelcaps::profile("gemini-3.6-flash"));
+        let mut ir = ir_for(
+            "gemini-3.6-flash",
+            json!({ "temperature": 0.7, "topP": 0.9 }),
+        );
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "",
+            &modelcaps::profile("gemini-3.6-flash"),
+        );
         assert!(p.get("temperature").is_none());
         assert!(p.get("top_p").is_none());
     }
@@ -310,9 +337,17 @@ mod tests {
         let mut ir = ir_for("gemini-4-argon", json!({}));
         ir.system = Some(json!({ "parts": [{ "text": "be nice" }, { "text": "really" }] }));
         ir.contents = vec![json!({"role": "model", "parts": [{"text": "ok"}]})];
-        let p = build_request(&mut ir, PortKind::Oai, "", &modelcaps::profile("gemini-4-argon"));
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "",
+            &modelcaps::profile("gemini-4-argon"),
+        );
         let messages = p["messages"].as_array().unwrap();
-        assert_eq!(messages[0], json!({ "role": "system", "content": "be nice\nreally" }));
+        assert_eq!(
+            messages[0],
+            json!({ "role": "system", "content": "be nice\nreally" })
+        );
         // No user turn anywhere: the system role is still never degraded.
         assert_eq!(messages[1]["role"], "assistant");
         assert_eq!(messages[1]["content"], "ok");
@@ -328,61 +363,126 @@ mod tests {
             ]}),
             json!({"role": "model", "parts": [{"text": "a cat"}]}),
         ];
-        let p = build_request(&mut ir, PortKind::Oai, "", &modelcaps::profile("gemini-4-argon"));
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "",
+            &modelcaps::profile("gemini-4-argon"),
+        );
         let messages = p["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "user");
-        assert_eq!(messages[0]["content"], json!([
-            { "type": "text", "text": "what is this?" },
-            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA" } }
-        ]));
+        assert_eq!(
+            messages[0]["content"],
+            json!([
+                { "type": "text", "text": "what is this?" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA" } }
+            ])
+        );
         assert!(messages[0].get("extra_content").is_none());
         assert_eq!(messages[1]["role"], "assistant");
-        assert_eq!(messages[1]["extra_content"]["google"]["thought_signature"], SKIP_SIGNATURE);
+        assert_eq!(
+            messages[1]["extra_content"]["google"]["thought_signature"],
+            SKIP_SIGNATURE
+        );
     }
 
     #[test]
     fn oai_port_thinking_uses_forced_then_family_default() {
         // forced empty -> family default (3.1 pro = HIGH).
         let mut ir = ir_for("gemini-3.1-pro", json!({}));
-        let p = build_request(&mut ir, PortKind::Oai, "", &modelcaps::profile("gemini-3.1-pro"));
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "",
+            &modelcaps::profile("gemini-3.1-pro"),
+        );
         let tc = &p["extra_body"]["google"]["thinking_config"];
         assert_eq!(tc["thinking_level"], "HIGH");
         assert_eq!(tc["include_thoughts"], true);
 
         // forced=minimal on 3.1-pro (no minimal level) -> clamps down to LOW.
         let mut ir = ir_for("gemini-3.1-pro", json!({}));
-        let p = build_request(&mut ir, PortKind::Oai, "minimal", &modelcaps::profile("gemini-3.1-pro"));
-        assert_eq!(p["extra_body"]["google"]["thinking_config"]["thinking_level"], "LOW");
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "minimal",
+            &modelcaps::profile("gemini-3.1-pro"),
+        );
+        assert_eq!(
+            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            "LOW"
+        );
 
         // xhigh on argon clamps down to HIGH; on neon it is kept.
         let mut ir = ir_for("gemini-4-argon", json!({}));
-        let p = build_request(&mut ir, PortKind::Oai, "xhigh", &modelcaps::profile("gemini-4-argon"));
-        assert_eq!(p["extra_body"]["google"]["thinking_config"]["thinking_level"], "HIGH");
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "xhigh",
+            &modelcaps::profile("gemini-4-argon"),
+        );
+        assert_eq!(
+            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            "HIGH"
+        );
         let mut ir = ir_for("gemini-4-neon", json!({}));
-        let p = build_request(&mut ir, PortKind::Oai, "xhigh", &modelcaps::profile("gemini-4-neon"));
-        assert_eq!(p["extra_body"]["google"]["thinking_config"]["thinking_level"], "XHIGH");
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "xhigh",
+            &modelcaps::profile("gemini-4-neon"),
+        );
+        assert_eq!(
+            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            "XHIGH"
+        );
     }
 
     #[test]
     fn gemini_port_passthrough_thinking_when_not_forced() {
         let gc = json!({ "thinkingConfig": { "thinkingLevel": "LOW", "includeThoughts": false } });
         let mut ir = ir_for("gemini-3.1-pro", gc);
-        let p = build_request(&mut ir, PortKind::Gemini, "", &modelcaps::profile("gemini-3.1-pro"));
+        let p = build_request(
+            &mut ir,
+            PortKind::Gemini,
+            "",
+            &modelcaps::profile("gemini-3.1-pro"),
+        );
         let tc = &p["extra_body"]["google"]["thinking_config"];
         assert_eq!(tc["thinking_level"], "LOW");
         assert_eq!(tc["include_thoughts"], false);
         assert!(tc.get("thinkingLevel").is_none());
 
         // forced set -> override.
-        let mut ir = ir_for("gemini-3.1-pro", json!({ "thinkingConfig": { "thinkingLevel": "LOW" } }));
-        let p = build_request(&mut ir, PortKind::Gemini, "high", &modelcaps::profile("gemini-3.1-pro"));
-        assert_eq!(p["extra_body"]["google"]["thinking_config"]["thinking_level"], "HIGH");
+        let mut ir = ir_for(
+            "gemini-3.1-pro",
+            json!({ "thinkingConfig": { "thinkingLevel": "LOW" } }),
+        );
+        let p = build_request(
+            &mut ir,
+            PortKind::Gemini,
+            "high",
+            &modelcaps::profile("gemini-3.1-pro"),
+        );
+        assert_eq!(
+            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            "HIGH"
+        );
 
         // A client level the model does not have is clamped (argon has no minimal).
-        let gc = json!({ "thinkingConfig": { "thinkingLevel": "minimal", "includeThoughts": true } });
+        let gc =
+            json!({ "thinkingConfig": { "thinkingLevel": "minimal", "includeThoughts": true } });
         let mut ir = ir_for("gemini-4-argon", gc);
-        let p = build_request(&mut ir, PortKind::Gemini, "", &modelcaps::profile("gemini-4-argon"));
-        assert_eq!(p["extra_body"]["google"]["thinking_config"]["thinking_level"], "LOW");
+        let p = build_request(
+            &mut ir,
+            PortKind::Gemini,
+            "",
+            &modelcaps::profile("gemini-4-argon"),
+        );
+        assert_eq!(
+            p["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            "LOW"
+        );
     }
 
     #[test]
@@ -393,12 +493,28 @@ mod tests {
             "responseSchema": { "type": "object", "properties": { "user_name": { "type": "string" } } }
         });
         let mut ir = ir_for("gemini-4-argon", gc);
-        let p = build_request(&mut ir, PortKind::Oai, "", &modelcaps::profile("gemini-4-argon"));
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "",
+            &modelcaps::profile("gemini-4-argon"),
+        );
         assert_eq!(p["seed"], 42);
         assert_eq!(p["response_format"]["type"], "json_schema");
-        assert_eq!(p["response_format"]["json_schema"]["schema"]["properties"]["user_name"]["type"], "string");
-        let mut ir = ir_for("gemini-4-argon", json!({ "responseMimeType": "application/json" }));
-        let p = build_request(&mut ir, PortKind::Oai, "", &modelcaps::profile("gemini-4-argon"));
+        assert_eq!(
+            p["response_format"]["json_schema"]["schema"]["properties"]["user_name"]["type"],
+            "string"
+        );
+        let mut ir = ir_for(
+            "gemini-4-argon",
+            json!({ "responseMimeType": "application/json" }),
+        );
+        let p = build_request(
+            &mut ir,
+            PortKind::Oai,
+            "",
+            &modelcaps::profile("gemini-4-argon"),
+        );
         assert_eq!(p["response_format"]["type"], "json_object");
     }
 

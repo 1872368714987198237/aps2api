@@ -76,8 +76,7 @@ impl Ctx {
 
 async fn backoff_sleep(cfg: &Config, attempt: u32) {
     tokio::time::sleep(std::time::Duration::from_secs(retry::retry_delay(
-        &cfg.retry,
-        attempt,
+        &cfg.retry, attempt,
     )))
     .await;
 }
@@ -830,14 +829,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
             drop(rx);
         });
-        let outcome = wait_next_with_step(
-            &mut stream,
-            &tx,
-            false,
-            None,
-            Duration::from_millis(5),
-        )
-        .await;
+        let outcome =
+            wait_next_with_step(&mut stream, &tx, false, None, Duration::from_millis(5)).await;
         watcher.await.unwrap();
         assert!(matches!(outcome, Err(WaitFail::Disconnected)));
         assert!(tx.is_closed());

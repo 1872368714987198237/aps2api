@@ -96,7 +96,11 @@ pub fn profile(model: &str) -> Profile {
         if takes_xhigh {
             levels.push("xhigh");
         }
-        let default_level = if is_cyber || takes_xhigh { "high" } else { "medium" };
+        let default_level = if is_cyber || takes_xhigh {
+            "high"
+        } else {
+            "medium"
+        };
         (levels, default_level.to_string(), true)
     } else {
         let supports_minimal = !is_pro && minor < 7;
@@ -111,8 +115,7 @@ pub fn profile(model: &str) -> Profile {
         } else {
             "medium"
         };
-        let sampling_deprecated =
-            (minor >= 6) || (minor == 5 && is_flash_lite);
+        let sampling_deprecated = (minor >= 6) || (minor == 5 && is_flash_lite);
         (levels, default_level.to_string(), sampling_deprecated)
     };
     Profile {
@@ -213,7 +216,11 @@ mod tests {
     fn gemini_4_neon_and_hydrogen_take_xhigh() {
         for name in ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-neon-cyber"] {
             let p = profile(name);
-            assert_eq!(level_levels(&p), ["low", "medium", "high", "xhigh"], "{name}");
+            assert_eq!(
+                level_levels(&p),
+                ["low", "medium", "high", "xhigh"],
+                "{name}"
+            );
             assert_eq!(p.default_level, "high", "{name}");
         }
     }
@@ -221,7 +228,10 @@ mod tests {
     #[test]
     fn cyber_variants_default_to_high() {
         assert_eq!(profile("gemini-4-carbon-cyber").default_level, "high");
-        assert_eq!(profile("gemini-4-argon-cyber-permissive").default_level, "high");
+        assert_eq!(
+            profile("gemini-4-argon-cyber-permissive").default_level,
+            "high"
+        );
     }
 
     #[test]

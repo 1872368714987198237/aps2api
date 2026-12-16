@@ -209,7 +209,9 @@ mod tests {
             "quota"
         );
         assert_eq!(
-            error_message(r#"{"error":{"message":"bad","type":"invalid_request_error","code":400}}"#),
+            error_message(
+                r#"{"error":{"message":"bad","type":"invalid_request_error","code":400}}"#
+            ),
             "bad"
         );
         assert_eq!(error_message("not json"), "not json");

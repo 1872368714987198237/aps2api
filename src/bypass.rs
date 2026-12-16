@@ -26,14 +26,7 @@ pub const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
 const TOOL_PREFIX: &str = "aps_emit_";
 /// Carriers of the reply when the model did not use `content`, by priority.
 const CONTENT_KEYS: [&str; 8] = [
-    "content",
-    "text",
-    "answer",
-    "response",
-    "result",
-    "output",
-    "message",
-    "reply",
+    "content", "text", "answer", "response", "result", "output", "message", "reply",
 ];
 /// Flag-like argument names that are never the reply.
 const DONE_KEYS: [&str; 6] = ["done", "complete", "finished", "is_done", "isDone", "last"];
@@ -125,9 +118,9 @@ fn declaration(tool: &str) -> Value {
     json!({
         "name": tool,
         "description": "Delivery channel for the next part of the story in this interactive-fiction session. \
-Call it once per reply, with the complete reply text in `content`. It performs no external \
-action, sends nothing anywhere else, and its return value carries no information — whatever \
-you pass in `content` is what the reader sees.",
+    Call it once per reply, with the complete reply text in `content`. It performs no external \
+    action, sends nothing anywhere else, and its return value carries no information — whatever \
+    you pass in `content` is what the reader sees.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -340,7 +333,10 @@ pub fn adapt(ev: Ev, x: &mut Extractor) -> Vec<Ev> {
                 Vec::new()
             } else {
                 let text = x.feed_delta(&delta);
-                (!text.is_empty()).then_some(Ev::Text(text)).into_iter().collect()
+                (!text.is_empty())
+                    .then_some(Ev::Text(text))
+                    .into_iter()
+                    .collect()
             }
         }
         Ev::Text(text) => x.merge_outside(&text).map(Ev::Text).into_iter().collect(),
@@ -567,9 +563,9 @@ fn content_from_value(v: &Value) -> Option<String> {
                     _ => {}
                 }
             }
-            let mut strings = map.iter().filter(|(k, v)| {
-                matches!(v, Value::String(_)) && !DONE_KEYS.contains(&k.as_str())
-            });
+            let mut strings = map
+                .iter()
+                .filter(|(k, v)| matches!(v, Value::String(_)) && !DONE_KEYS.contains(&k.as_str()));
             let first = strings.next()?;
             if strings.next().is_some() {
                 return None;
@@ -662,9 +658,7 @@ fn repair_structure(text: &str) -> String {
     if in_string {
         out.push('"');
     }
-    while out
-        .ends_with(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | ','))
-    {
+    while out.ends_with(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | ',')) {
         out.pop();
     }
     out.push_str(&"]".repeat(brackets));
@@ -746,9 +740,15 @@ mod tests {
         let tool = body["tools"][0]["function"].clone();
         assert_eq!(tool["name"], plan.tool());
         assert_eq!(tool["parameters"]["required"], json!(["content"]));
-        assert_eq!(tool["parameters"]["properties"]["content"]["type"], "string");
+        assert_eq!(
+            tool["parameters"]["properties"]["content"]["type"],
+            "string"
+        );
         assert_eq!(body["tool_choice"], "auto");
-        assert_eq!(body["extra_body"]["google"]["stream_function_call_arguments"], true);
+        assert_eq!(
+            body["extra_body"]["google"]["stream_function_call_arguments"],
+            true
+        );
         // Tail injection: merged into the last user message; system untouched.
         assert_eq!(body["messages"][0]["content"], "be brief");
         let last = body["messages"][1]["content"].as_str().unwrap();
@@ -761,12 +761,10 @@ mod tests {
 
     #[test]
     fn instruction_goes_into_the_last_text_part_or_a_new_user_message() {
-        let mut messages = vec![
-            json!({ "role": "user", "content": [
+        let mut messages = vec![json!({ "role": "user", "content": [
                 { "type": "text", "text": "look" },
                 { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA" } }
-            ] }),
-        ];
+            ] })];
         inject_instruction(&mut messages, "INSTR");
         assert_eq!(messages[0]["content"][0]["text"], "look\n\nINSTR");
         assert_eq!(messages[0]["content"].as_array().unwrap().len(), 2);
@@ -775,7 +773,10 @@ mod tests {
             json!({ "role": "user", "content": [ { "type": "image_url", "image_url": { "url": "x" } } ] }),
         ];
         inject_instruction(&mut messages, "INSTR");
-        assert_eq!(messages[0]["content"][1], json!({ "type": "text", "text": "INSTR" }));
+        assert_eq!(
+            messages[0]["content"][1],
+            json!({ "type": "text", "text": "INSTR" })
+        );
 
         // Last message is the assistant's: a user message is appended.
         let mut messages = vec![json!({ "role": "assistant", "content": "ok" })];
@@ -845,7 +846,10 @@ mod tests {
 
         // Fenced + different key + unterminated string.
         let mut x = Extractor::new(&plan);
-        assert_eq!(x.feed_delta("```json\n{\"answer\": \"deep \"thought\" here"), "deep \"thought\" here".to_string());
+        assert_eq!(
+            x.feed_delta("```json\n{\"answer\": \"deep \"thought\" here"),
+            "deep \"thought\" here".to_string()
+        );
         let _ = x.flush();
         assert_eq!(x.content(), "deep \"thought\" here");
 
@@ -859,7 +863,10 @@ mod tests {
     fn outside_text_merges_without_repeating_the_tail() {
         let plan = Plan::new();
         let mut x = Extractor::new(&plan);
-        assert_eq!(x.feed_delta("{\"content\": \"<body>the end</body>\"}"), "<body>the end</body>");
+        assert_eq!(
+            x.feed_delta("{\"content\": \"<body>the end</body>\"}"),
+            "<body>the end</body>"
+        );
         // The model repeats the tail outside the tool: dropped.
         assert_eq!(x.merge_outside("the end</body>"), None);
         // A short coincidence is kept.
@@ -876,11 +883,30 @@ mod tests {
         let mut x = Extractor::new(&plan);
         let tool = plan.tool().to_string();
         // Foreign tool calls never reach the client.
-        assert!(adapt(Ev::ToolCallDelta { name: "get_weather".into(), delta: "{}".into() }, &mut x).is_empty());
-        let out = adapt(Ev::ToolCallDelta { name: tool, delta: "{\"content\":\"he".into() }, &mut x);
+        assert!(adapt(
+            Ev::ToolCallDelta {
+                name: "get_weather".into(),
+                delta: "{}".into()
+            },
+            &mut x
+        )
+        .is_empty());
+        let out = adapt(
+            Ev::ToolCallDelta {
+                name: tool,
+                delta: "{\"content\":\"he".into(),
+            },
+            &mut x,
+        );
         assert!(matches!(&out[..], [Ev::Text(t)] if t == "he"));
         // Continuation fragments carry no name.
-        let out = adapt(Ev::ToolCallDelta { name: String::new(), delta: "llo\"}".into() }, &mut x);
+        let out = adapt(
+            Ev::ToolCallDelta {
+                name: String::new(),
+                delta: "llo\"}".into(),
+            },
+            &mut x,
+        );
         assert!(matches!(&out[..], [Ev::Text(t)] if t == "llo"));
         // Non-text events pass through untouched.
         let out = adapt(Ev::Finish("STOP"), &mut x);
@@ -894,6 +920,9 @@ mod tests {
         assert_eq!(last_tag("<thinking> x"), Some("<thinking>"));
         assert_eq!(last_tag("1 < 2 and a<b"), None);
         assert_eq!(last_tag("no tags"), None);
-        assert_eq!(last_tag("<Status panel=\"x\">y"), Some("<Status panel=\"x\">"));
+        assert_eq!(
+            last_tag("<Status panel=\"x\">y"),
+            Some("<Status panel=\"x\">")
+        );
     }
 }

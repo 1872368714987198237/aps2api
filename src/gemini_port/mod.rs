@@ -244,7 +244,11 @@ mod dispatch_tests {
             port: 8080,
             socks5: None,
             express: crate::config::ExpressConfig {
-                api_key: if express { "AQ.test-key".into() } else { String::new() },
+                api_key: if express {
+                    "AQ.test-key".into()
+                } else {
+                    String::new()
+                },
                 project_id: "p".into(),
                 location: "global".into(),
             },
@@ -294,7 +298,13 @@ mod dispatch_tests {
         let (status, body) = req(state, "POST", "/v1beta/models/nope:generateContent", CHAT).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.contains("not in model.json"), "{body}");
-        let (status, _) = req(state, "POST", "/v1beta/models/bypass-nope:generateContent", CHAT).await;
+        let (status, _) = req(
+            state,
+            "POST",
+            "/v1beta/models/bypass-nope:generateContent",
+            CHAT,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 

@@ -32,11 +32,7 @@ pub fn split_model_name(requested: &str) -> (String, bool) {
 /// Resolve a requested name against model.json: `(listed name, bypass)`.
 pub fn resolve(models: &ModelFile, requested: &str) -> Result<(String, bool), ApiError> {
     let (bare, bypass) = split_model_name(requested);
-    let name = models
-        .alias_map
-        .get(&bare)
-        .cloned()
-        .unwrap_or(bare);
+    let name = models.alias_map.get(&bare).cloned().unwrap_or(bare);
     if models.models.iter().any(|m| m == &name) {
         Ok((name, bypass))
     } else {
@@ -76,27 +72,54 @@ mod tests {
 
     #[test]
     fn bare_names_do_not_bypass() {
-        assert_eq!(split_model_name("gemini-4-argon"), ("gemini-4-argon".into(), false));
-        assert_eq!(split_model_name("  gemini-4-neon "), ("gemini-4-neon".into(), false));
+        assert_eq!(
+            split_model_name("gemini-4-argon"),
+            ("gemini-4-argon".into(), false)
+        );
+        assert_eq!(
+            split_model_name("  gemini-4-neon "),
+            ("gemini-4-neon".into(), false)
+        );
     }
 
     #[test]
     fn both_prefix_spellings_flag_bypass() {
-        assert_eq!(split_model_name("bypass-gemini-4-argon"), ("gemini-4-argon".into(), true));
-        assert_eq!(split_model_name("bypass/gemini-4-argon"), ("gemini-4-argon".into(), true));
+        assert_eq!(
+            split_model_name("bypass-gemini-4-argon"),
+            ("gemini-4-argon".into(), true)
+        );
+        assert_eq!(
+            split_model_name("bypass/gemini-4-argon"),
+            ("gemini-4-argon".into(), true)
+        );
         // A prefix alone is not an alias.
         assert_eq!(split_model_name("bypass-"), ("bypass-".into(), false));
         // Unknown prefixes stay part of the name.
-        assert_eq!(split_model_name("fake-streaming/express/x"), ("fake-streaming/express/x".into(), false));
+        assert_eq!(
+            split_model_name("fake-streaming/express/x"),
+            ("fake-streaming/express/x".into(), false)
+        );
     }
 
     #[test]
     fn resolve_strips_prefix_then_applies_alias_map() {
         let m = models();
-        assert_eq!(resolve(&m, "gemini-4-argon").unwrap(), ("gemini-4-argon".into(), false));
-        assert_eq!(resolve(&m, "bypass-gemini-4-neon").unwrap(), ("gemini-4-neon".into(), true));
-        assert_eq!(resolve(&m, "gpt-4o").unwrap(), ("gemini-4-argon".into(), false));
-        assert_eq!(resolve(&m, "bypass/gpt-4o").unwrap(), ("gemini-4-argon".into(), true));
+        assert_eq!(
+            resolve(&m, "gemini-4-argon").unwrap(),
+            ("gemini-4-argon".into(), false)
+        );
+        assert_eq!(
+            resolve(&m, "bypass-gemini-4-neon").unwrap(),
+            ("gemini-4-neon".into(), true)
+        );
+        assert_eq!(
+            resolve(&m, "gpt-4o").unwrap(),
+            ("gemini-4-argon".into(), false)
+        );
+        assert_eq!(
+            resolve(&m, "bypass/gpt-4o").unwrap(),
+            ("gemini-4-argon".into(), true)
+        );
     }
 
     #[test]

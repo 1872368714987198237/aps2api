@@ -159,7 +159,10 @@ mod tests {
     fn new_ir_defaults() {
         let ir = Ir::new("bypass-gemini-4-argon".into(), true);
         assert!(ir.stream);
-        assert!(!ir.bypass, "routing is resolved by the handler, not at parse");
+        assert!(
+            !ir.bypass,
+            "routing is resolved by the handler, not at parse"
+        );
         assert!(ir.model.contains("bypass-"));
         assert!(ir.contents.is_empty());
     }

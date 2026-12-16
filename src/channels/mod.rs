@@ -321,7 +321,10 @@ fn usage_to_gemini(usage: &Map<String, Value>) -> Value {
         .max(0);
     let completion = count("completion_tokens");
     let mut out = Map::new();
-    out.insert("promptTokenCount".into(), Value::from(count("prompt_tokens")));
+    out.insert(
+        "promptTokenCount".into(),
+        Value::from(count("prompt_tokens")),
+    );
     out.insert(
         "candidatesTokenCount".into(),
         Value::from((completion - reasoning).max(0)),
@@ -431,9 +434,10 @@ mod tests {
     async fn sse_lines_parse_in_place() {
         let (tx, mut rx) = mpsc::channel::<Ev>(8);
         let payload = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
-        let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
-            Bytes::from(format!(": comment\n\n{}\n\ndata: [DONE]\n\n", chunk(payload))),
-        )]);
+        let stream =
+            futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(Bytes::from(
+                format!(": comment\n\n{}\n\ndata: [DONE]\n\n", chunk(payload)),
+            ))]);
         pump_sse_with_limit(stream, tx, 1024).await;
         assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "hi"));
         assert!(rx.recv().await.is_none(), "comment/[DONE] produce nothing");
@@ -546,7 +550,11 @@ mod tests {
         // line walk must emit every event exactly once, in order.
         let (tx, mut rx) = mpsc::channel::<Ev>(128);
         let body: String = (0..50)
-            .map(|i| chunk(&format!(r#"{{"choices":[{{"delta":{{"content":"{i}"}}}}]}}"#)))
+            .map(|i| {
+                chunk(&format!(
+                    r#"{{"choices":[{{"delta":{{"content":"{i}"}}}}]}}"#
+                ))
+            })
             .collect();
         let stream = futures_util::stream::iter(vec![Ok::<Bytes, std::convert::Infallible>(
             Bytes::from(body),
@@ -602,14 +610,18 @@ mod tests {
         extract_oai(&mut chunk, &mut out);
         assert_eq!(out.len(), 2);
         assert!(matches!(&out[0], Ev::Thought(t) if t == "thinking"));
-        assert!(matches!(&out[1], Ev::ToolCallDelta { name, delta } if name == "aps_emit_x" && delta == "{\"content\":\"On"));
+        assert!(
+            matches!(&out[1], Ev::ToolCallDelta { name, delta } if name == "aps_emit_x" && delta == "{\"content\":\"On")
+        );
         // Arguments continuation frames carry the id only (no name).
         let mut chunk = json!({
             "choices": [{ "delta": { "tool_calls": [ { "id": "call_1", "function": { "arguments": "ce upon" } } ] }, "finish_reason": null }]
         });
         let mut out = Vec::new();
         extract_oai(&mut chunk, &mut out);
-        assert!(matches!(&out[0], Ev::ToolCallDelta { name, delta } if name.is_empty() && delta == "ce upon"));
+        assert!(
+            matches!(&out[0], Ev::ToolCallDelta { name, delta } if name.is_empty() && delta == "ce upon")
+        );
     }
 
     #[test]
@@ -640,9 +652,15 @@ mod tests {
         });
         let mut out = Vec::new();
         extract_oai(&mut chunk, &mut out);
-        assert!(matches!(&out[0], Ev::Usage(u) if u["candidatesTokenCount"] == 2 && u.get("thoughtsTokenCount").is_none()));
+        assert!(
+            matches!(&out[0], Ev::Usage(u) if u["candidatesTokenCount"] == 2 && u.get("thoughtsTokenCount").is_none())
+        );
         assert!(matches!(&out[1], Ev::Finish("SAFETY")));
-        for (reason, want) in [("stop", "STOP"), ("tool_calls", "STOP"), ("length", "MAX_TOKENS")] {
+        for (reason, want) in [
+            ("stop", "STOP"),
+            ("tool_calls", "STOP"),
+            ("length", "MAX_TOKENS"),
+        ] {
             assert_eq!(map_finish_reason(reason), want);
         }
         // The final usage-only chunk carries empty choices: usage alone.

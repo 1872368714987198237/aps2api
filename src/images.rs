@@ -223,11 +223,7 @@ pub fn image_budget() -> usize {
 /// budget is REQUEST-wide: it spans every turn, so a long conversation cannot
 /// inline one cap's worth of images per turn (spec §9.3). `proxied` = a socks5
 /// proxy is configured for outbound traffic (skips the private-IP check).
-pub async fn fetch_remote_parts(
-    client: &reqwest::Client,
-    proxied: bool,
-    contents: &mut [Value],
-) {
+pub async fn fetch_remote_parts(client: &reqwest::Client, proxied: bool, contents: &mut [Value]) {
     let fetch = |url: String| {
         let client = client.clone();
         async move { fetch_remote_image(&client, proxied, &url).await }

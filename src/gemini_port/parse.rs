@@ -70,7 +70,10 @@ pub fn parse(model_in_path: &str, stream: bool, body: &Value) -> Result<Ir, ApiE
                 // this gateway (the real one is not held): swap in the
                 // official skip-sentinel rather than forward or drop it.
                 if m.get("thoughtSignature").is_some_and(Value::is_string) {
-                    m.insert("thoughtSignature".into(), Value::String(SKIP_SIGNATURE.to_string()));
+                    m.insert(
+                        "thoughtSignature".into(),
+                        Value::String(SKIP_SIGNATURE.to_string()),
+                    );
                 }
                 // An empty part (no keys beyond those) is skipped.
                 if m.is_empty() {
@@ -278,7 +281,10 @@ mod tests {
         let body = json!({ "contents": [{ "role": "user", "parts": [{ "text": "x" }] }] });
         let ir = parse("bypass-gemini-4-argon", true, &body).unwrap();
         assert_eq!(ir.model, "bypass-gemini-4-argon");
-        assert!(!ir.bypass, "the handler resolves routing through router::resolve");
+        assert!(
+            !ir.bypass,
+            "the handler resolves routing through router::resolve"
+        );
         assert!(ir.stream);
     }
 

@@ -112,7 +112,11 @@ fn upstream_error_response(e: &UpstreamError) -> Response {
         .into_response()
 }
 
-async fn handle_chat(state: &AppState, body: &Value, received_at: Instant) -> Result<Response, ApiError> {
+async fn handle_chat(
+    state: &AppState,
+    body: &Value,
+    received_at: Instant,
+) -> Result<Response, ApiError> {
     let mut ir = parse::parse(body)?;
     // Routing: `bypass-<model>` → tool-call bypass, bare name → normal.
     let (name, bypass) = router::resolve(&state.models, &ir.model)?;

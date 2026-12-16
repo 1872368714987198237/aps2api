@@ -899,7 +899,7 @@ mod tests {
                 .is_none(),
             "prefer: no mode, the model may answer in plain text"
         );
-        let instruction = &body["contents"][0]["parts"][0]["text"];
+        let instruction = body["contents"][0]["parts"][0]["text"].as_str().unwrap();
         assert!(instruction.starts_with("continue the story\n\nA small note about"));
         assert!(instruction.contains(&format!("function `{}`", plan.tool())));
 
@@ -1120,10 +1120,10 @@ mod tests {
         let out = adapt(Ev::Text("…".into()), &mut x);
         assert!(matches!(&out[..], [Ev::Text(t)] if t == "…"));
         assert!(
-            matches!(adapt(Ev::Finish("STOP".into()), &mut x)[..], [Ev::Finish(f)] if f == "STOP")
+            matches!(&adapt(Ev::Finish("STOP".into()), &mut x)[..], [Ev::Finish(f)] if f == "STOP")
         );
         assert!(
-            matches!(adapt(Ev::Blocked("SAFETY".into()), &mut x)[..], [Ev::Blocked(b)] if b == "SAFETY")
+            matches!(&adapt(Ev::Blocked("SAFETY".into()), &mut x)[..], [Ev::Blocked(b)] if b == "SAFETY")
         );
         // Pieces split at every char boundary reassemble exactly.
         let full = "你😀好";

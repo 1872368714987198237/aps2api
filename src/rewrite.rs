@@ -312,7 +312,7 @@ mod tests {
         }
         assert_eq!(p["stop"], json!(["END"]));
         assert_eq!(p["stream"], false);
-        assert_eq!(p["stream_options"]["include_usage"], true);
+        assert!(p.get("stream_options").is_none(), "only legal with stream: true");
         assert!(p.get("model").is_none(), "the channel sets the model id");
     }
 

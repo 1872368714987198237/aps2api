@@ -483,8 +483,9 @@ mod tests {
             Ok::<Bytes, std::convert::Infallible>(Bytes::copy_from_slice(&bytes[10..])),
         ]);
         pump_single(stream, tx).await;
-        assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "hi"));
+        // finish_reason is extracted before the message fields.
         assert!(matches!(rx.recv().await, Some(Ev::Finish("STOP"))));
+        assert!(matches!(rx.recv().await, Some(Ev::Text(t)) if t == "hi"));
         assert!(rx.recv().await.is_none());
     }
 

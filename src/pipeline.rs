@@ -791,8 +791,14 @@ mod tests {
 
     /// An upstream that never produces an event.
     fn silent_stream() -> EvStream {
-        let (_tx, rx) = mpsc::channel::<Ev>(4);
-        EvStream::new(rx, tokio::spawn(std::future::pending::<()>()))
+        // The reader task OWNS the upstream sender: dropping it here would
+        // close the channel and make `next()` return None at once.
+        let (tx, rx) = mpsc::channel::<Ev>(4);
+        let pump = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            let _hold = tx; // lives as long as the task
+        });
+        EvStream::new(rx, pump)
     }
 
     #[tokio::test]

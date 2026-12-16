@@ -796,14 +796,14 @@ mod tests {
         assert_eq!(x.feed_delta("ent\": \"Once"), "Once");
         // Escape split across fragments: `\\` then `n` -> one newline.
         assert_eq!(x.feed_delta(" upon a ti\\"), " upon a ti");
-        assert_eq!(x.feed_delta("n time "), "\ntime ");
+        assert_eq!(x.feed_delta("n time "), "\n time ");
         // Surrogate pair split across fragments (😀 = U+1F600): held until complete.
         assert_eq!(x.feed_delta("\\uD83D"), "");
         assert_eq!(x.feed_delta("\\uDE00!\"}"), "😀!");
         // Anything after the closing quote is ignored.
         assert_eq!(x.feed_delta("garbage"), "");
         assert!(x.flush().is_empty());
-        assert_eq!(x.content(), "Once upon a ti\ntime 😀!");
+        assert_eq!(x.content(), "Once upon a ti\n time 😀!");
     }
 
     #[test]
@@ -846,11 +846,8 @@ mod tests {
 
         // Fenced + different key + unterminated string.
         let mut x = Extractor::new(&plan);
-        assert_eq!(
-            x.feed_delta("```json\n{\"answer\": \"deep \"thought\" here"),
-            "deep \"thought\" here".to_string()
-        );
-        let _ = x.flush();
+        assert_eq!(x.feed_delta("```json\n{\"answer\": \"deep \"thought\" here"), "");
+        assert_eq!(x.flush(), "deep \"thought\" here");
         assert_eq!(x.content(), "deep \"thought\" here");
 
         // Escaped quotes and nested JSON-looking text inside the content.

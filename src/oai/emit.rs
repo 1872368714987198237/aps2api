@@ -49,6 +49,9 @@ pub struct OaiEmitter {
     sent_role: bool,
     saw_content: bool,
     finish_reason: Option<&'static str>,
+    /// The upstream reason as it arrived (MAX_TOKENS / SAFETY / STOP), for
+    /// the empty-response diagnosis — `finish_reason` is already mapped.
+    upstream_finish: Option<&'static str>,
     usage: Option<Value>,
     // Non-streaming aggregation.
     content: String,
@@ -70,6 +73,7 @@ impl OaiEmitter {
             sent_role: false,
             saw_content: false,
             finish_reason: None,
+            upstream_finish: None,
             usage: None,
             content: String::new(),
             reasoning: String::new(),
@@ -125,6 +129,7 @@ impl OaiEmitter {
                 out.push(self.chunk_bytes(&json!({ "reasoning_content": t }), None));
             }
             Ev::Finish(f) => {
+                self.upstream_finish = Some(f);
                 self.finish_reason = Some(map_finish_reason(f));
             }
             Ev::Usage(u) => self.usage = Some(map_usage(u)),
@@ -187,7 +192,10 @@ impl OaiEmitter {
                 self.content.push_str(t);
             }
             Ev::Thought(t) => self.reasoning.push_str(t),
-            Ev::Finish(f) => self.finish_reason = Some(map_finish_reason(f)),
+            Ev::Finish(f) => {
+                self.upstream_finish = Some(f);
+                self.finish_reason = Some(map_finish_reason(f));
+            }
             Ev::Usage(u) => self.usage = Some(map_usage(u)),
             Ev::ToolCallDelta { .. } => {}
             Ev::Error(_) => {}
@@ -195,7 +203,7 @@ impl OaiEmitter {
     }
 
     fn empty_diagnosis(&self) -> String {
-        match self.finish_reason {
+        match self.upstream_finish {
             Some(f) => format!("\n\n[aps2api] 上游结束但未输出正文(finishReason={f})。"),
             None => {
                 "\n\n[aps2api] 上游流已结束但未输出任何正文。请检查上游凭据或稍后重试。".to_string()

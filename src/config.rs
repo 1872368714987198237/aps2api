@@ -31,7 +31,7 @@ pub struct Config {
     pub retry: RetryConfig,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ExpressConfig {
     #[serde(default)]
     pub api_key: String,
@@ -39,6 +39,16 @@ pub struct ExpressConfig {
     pub project_id: String,
     #[serde(default = "default_location")]
     pub location: String,
+}
+
+impl Default for ExpressConfig {
+    fn default() -> Self {
+        ExpressConfig {
+            api_key: String::new(),
+            project_id: String::new(),
+            location: default_location(),
+        }
+    }
 }
 
 fn default_location() -> String {

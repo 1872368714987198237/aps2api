@@ -231,16 +231,6 @@ impl Extractor {
         &self.tool
     }
 
-    /// True once the transport tool was called (name seen or content streamed).
-    pub fn saw_call(&self) -> bool {
-        self.saw_call
-    }
-
-    /// Everything extracted so far.
-    pub fn content(&self) -> &str {
-        &self.content
-    }
-
     fn emit(&mut self, text: &str) {
         self.content.push_str(text);
         self.tail.push_str(text);
@@ -343,6 +333,19 @@ impl Extractor {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+impl Extractor {
+    /// True once the transport tool was called (name seen).
+    pub fn saw_call(&self) -> bool {
+        self.saw_call
+    }
+
+    /// Everything extracted so far.
+    pub fn content(&self) -> &str {
+        &self.content
     }
 }
 

@@ -295,7 +295,7 @@ mod dispatch_tests {
     #[tokio::test]
     async fn unknown_model_is_404_including_bypass_aliases() {
         let state = state_with(true);
-        let (status, body) = req(state, "POST", "/v1beta/models/nope:generateContent", CHAT).await;
+        let (status, body) = req(state.clone(), "POST", "/v1beta/models/nope:generateContent", CHAT).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.contains("not in model.json"), "{body}");
         let (status, _) = req(
@@ -320,7 +320,7 @@ mod dispatch_tests {
     #[tokio::test]
     async fn model_info_resolves_bypass_aliases() {
         let state = state_with(true);
-        let (status, body) = req(state, "GET", "/v1beta/models/bypass-m1", "").await;
+        let (status, body) = req(state.clone(), "GET", "/v1beta/models/bypass-m1", "").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(r#""name":"models/m1""#), "{body}");
         let (status, _) = req(state.clone(), "DELETE", "/v1beta/models/m1", "").await;

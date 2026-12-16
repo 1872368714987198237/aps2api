@@ -658,7 +658,7 @@ fn repair_structure(text: &str) -> String {
     if in_string {
         out.push('"');
     }
-    while out.ends_with(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | ',')) {
+    while out.ends_with([' ', '\t', '\n', '\r', '\u{b}', '\u{c}', ',']) {
         out.pop();
     }
     out.push_str(&"]".repeat(brackets));
@@ -716,7 +716,7 @@ fn scan_content(text: &str) -> Option<String> {
 
 /// Nothing but whitespace / `}` / `]` / `,` follows: the quote closes the value.
 fn is_terminator(rest: &str) -> bool {
-    rest.trim_start_matches(|c: char| matches!(c, '}' | ']' | ',' | ' ' | '\t' | '\n' | '\r'))
+    rest.trim_start_matches(['}', ']', ',', ' ', '\t', '\n', '\r'])
         .is_empty()
 }
 

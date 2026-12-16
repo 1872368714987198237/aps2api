@@ -124,14 +124,6 @@ impl OaiEmitter {
                 self.saw_content = true;
                 out.push(self.chunk_bytes(&json!({ "reasoning_content": t }), None));
             }
-            Ev::Image { mime, b64 } => {
-                self.ensure_role(&mut out);
-                self.saw_content = true;
-                out.push(self.chunk_bytes(
-                    &json!({ "content": format!("![Generated Image](data:{mime};base64,{b64})") }),
-                    None,
-                ));
-            }
             Ev::Finish(f) => {
                 self.finish_reason = Some(map_finish_reason(f));
             }
@@ -195,11 +187,6 @@ impl OaiEmitter {
                 self.content.push_str(t);
             }
             Ev::Thought(t) => self.reasoning.push_str(t),
-            Ev::Image { mime, b64 } => {
-                self.saw_content = true;
-                self.content
-                    .push_str(&format!("![Generated Image](data:{mime};base64,{b64})"));
-            }
             Ev::Finish(f) => self.finish_reason = Some(map_finish_reason(f)),
             Ev::Usage(u) => self.usage = Some(map_usage(u)),
             Ev::ToolCallDelta { .. } => {}

@@ -89,13 +89,6 @@ impl GeminiEmitter {
                     self.content_chunk(vec![json!({ "text": t, "thought": true })]),
                 ));
             }
-            Ev::Image { mime, b64 } => {
-                self.ensure_role(&mut out);
-                self.saw_content = true;
-                out.push(Self::with_model(self.content_chunk(vec![json!({
-                    "inlineData": { "mimeType": mime, "data": b64 }
-                })])));
-            }
             Ev::Finish(f) => {
                 self.finish_reason = Some(f.to_string());
                 out.push(Self::with_model(json!({
@@ -181,11 +174,6 @@ impl GeminiEmitter {
             Ev::Thought(t) => {
                 self.saw_content = true;
                 self.parts.push(json!({ "text": t, "thought": true }));
-            }
-            Ev::Image { mime, b64 } => {
-                self.saw_content = true;
-                self.parts
-                    .push(json!({ "inlineData": { "mimeType": mime, "data": b64 } }));
             }
             Ev::Finish(f) => self.finish_reason = Some(f.to_string()),
             Ev::Usage(u) => self.usage = Some(u.clone()),

@@ -100,10 +100,6 @@ impl UpstreamError {
 pub enum Ev {
     Text(String),
     Thought(String),
-    Image {
-        mime: String,
-        b64: String,
-    },
     /// `tool_calls[].function.arguments` increment — the COMPLETE argument
     /// string on the non-streaming path and on a stream that delivers the call
     /// in one piece, a fragment on a `stream_function_call_arguments` stream.

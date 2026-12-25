@@ -378,7 +378,7 @@ impl Registry {
                 benched_for_secs: n
                     .bench_until
                     .filter(|t| now < *t)
-                    .map(|t| (t - now).as_secs()),
+                    .map(|t| (t - now).as_millis().div_ceil(1000) as u64),
                 bench_count: n.bench_count,
                 in_flight: n.in_flight,
                 uses: n.uses,

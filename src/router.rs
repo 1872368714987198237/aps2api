@@ -209,7 +209,7 @@ mod tests {
         );
         let e = resolve(&m, "bypass-gemini-4-argon-search").unwrap_err();
         assert_eq!(e.status, 404);
-        assert!(e.message.contains("mutually exclusive"), "{e}");
+        assert!(e.message.contains("mutually exclusive"), "{e:?}");
         let e = resolve(&m, "bypass/gpt-4o-search").unwrap_err();
         assert_eq!(e.status, 404);
     }

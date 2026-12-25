@@ -84,10 +84,7 @@ pub fn build_config(nodes: &[NodeSpec], core: &CoreConfig, secret: Option<&str>)
         })
         .collect();
     root.insert(s("proxies"), serde_yaml::Value::Sequence(proxies));
-    root.insert(
-        s("listeners"),
-        serde_yaml::Value::Sequence(listeners),
-    );
+    root.insert(s("listeners"), serde_yaml::Value::Sequence(listeners));
     // No GeoIP/GeoSite rule: nothing is downloaded at startup; stray
     // connections (none exist — every listener bypasses rules) fail loudly.
     root.insert(

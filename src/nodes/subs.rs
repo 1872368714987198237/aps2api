@@ -73,13 +73,8 @@ pub async fn load_all(cfg: &NodesConfig) -> Loaded {
     for src in &cfg.subscriptions {
         match fetch(src).await {
             Ok(text) => {
-                let (kept, dropped) = parse_proxies(
-                    &text,
-                    &cfg.filter,
-                    &mut names,
-                    &mut ids,
-                    &mut loaded.nodes,
-                );
+                let (kept, dropped) =
+                    parse_proxies(&text, &cfg.filter, &mut names, &mut ids, &mut loaded.nodes);
                 loaded.dropped += dropped;
                 tracing::info!(
                     source = %host_of(&src.url),

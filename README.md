@@ -1,5 +1,7 @@
 # aps2api
 
+
+> Maintainer handoff (environment, rules, protocol, pitfalls, workflow): [HANDOFF.md](HANDOFF.md). Read it first.
 [![CI](https://github.com/1872368714987198237/aps2api/actions/workflows/ci.yml/badge.svg)](https://github.com/1872368714987198237/aps2api/actions/workflows/ci.yml)
 
 **aps2api** is a single-binary proxy, written in Rust, that turns Vertex AI

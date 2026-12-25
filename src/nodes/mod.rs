@@ -272,6 +272,20 @@ impl NodePool {
             .map_err(|e| format!("core binary task: {e}"))??;
         let first = core::listener_port(self.cfg.core.base_port, 0);
         let run = core::Running::start(&bin, &self.dir, &yaml, first).await?;
+        // Exactly one core per aps2api: anything else that aps2api ever
+        // started dies now, and if the duplicate had been the one answering
+        // the readiness probe, ours is restarted rather than left deaf.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let extra = core::kill_other_cores(run.pid());
+            if extra > 0 {
+                tracing::warn!(extra, "killed duplicate mihomo cores; exactly one is kept");
+                if !run.listener_alive(first).await {
+                    run.stop().await;
+                    return Err("the core lost its listeners after the duplicate cleanup".into());
+                }
+            }
+        }
         let nodes = loaded
             .nodes
             .iter()
@@ -308,7 +322,26 @@ impl NodePool {
         let mut fingerprint: Vec<u64> = Vec::new();
         let mut backoff = MIN_BACKOFF;
         let mut quiet_since: Option<Instant> = None;
+        // Every ~30s the single-core invariant is re-checked (defense in
+        // depth; a duplicate means double memory and port fights).
+        let mut ticks: u32 = 0;
         loop {
+            ticks = ticks.wrapping_add(1);
+            if ticks % 15 == 0 {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    let keep = self
+                        .core
+                        .lock()
+                        .await
+                        .as_ref()
+                        .and_then(core::Running::pid);
+                    let extra = core::kill_other_cores(keep);
+                    if extra > 0 {
+                        tracing::warn!(extra, "killed a duplicate mihomo core");
+                    }
+                }
+            }
             if current.is_none() {
                 let loaded = subs::load_all(&self.cfg).await;
                 self.record_load(&loaded).await;

@@ -96,12 +96,23 @@ pub fn build_config(nodes: &[NodeSpec], core: &CoreConfig, secret: Option<&str>)
         .unwrap_or_else(|e| format!("# config serialization failed: {e}\n"))
 }
 
-/// Kill cores left behind by an earlier aps2api that could not run its
-/// shutdown (pre-pdeathsig builds, or a `kill -9`): they still hold the
-/// listener ports and would make every restart fail. Only processes whose
-/// argv[0] is our extracted binary name are touched. Returns how many.
+/// A mihomo started by aps2api: its command line carries our work dir
+/// (`-d <dir>/.aps2api-mihomo`) whatever binary was used — the embedded
+/// one, an external `mihomo`, or a `core.binary` override.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn kill_stale_cores() -> usize {
+fn is_our_core(cmdline: &str) -> bool {
+    cmdline.contains(WORK_DIR)
+        || cmdline
+            .split(' ')
+            .next()
+            .is_some_and(|a0| a0.rsplit('/').next().unwrap_or(a0) == BIN_NAME)
+}
+
+/// SIGKILL every aps2api-started mihomo except `keep` (and never ourselves).
+/// The invariant is exactly one core per aps2api: two cores double the
+/// memory and fight over the listener ports. Returns how many were killed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn kill_other_cores(keep: Option<u32>) -> usize {
     let me = std::process::id();
     let mut killed = 0usize;
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -111,17 +122,14 @@ pub fn kill_stale_cores() -> usize {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        if pid == me {
+        if pid == me || Some(pid) == keep {
             continue;
         }
         let Ok(cmd) = std::fs::read(entry.path().join("cmdline")) else {
             continue;
         };
-        let argv0: Vec<u8> = cmd.iter().copied().take_while(|b| *b != 0).collect();
-        let is_ours = std::str::from_utf8(&argv0)
-            .map(|s| s.rsplit('/').next().unwrap_or(s) == BIN_NAME)
-            .unwrap_or(false);
-        if is_ours {
+        let text = String::from_utf8_lossy(&cmd).replace('\0', " ");
+        if is_our_core(&text) {
             // The pid was read from /proc a moment ago and matched by name.
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
@@ -130,6 +138,14 @@ pub fn kill_stale_cores() -> usize {
         }
     }
     killed
+}
+
+/// Cores left behind by an earlier aps2api that could not run its shutdown
+/// (pre-pdeathsig builds, or a `kill -9`): they still hold the listener
+/// ports and would make every restart fail.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn kill_stale_cores() -> usize {
+    kill_other_cores(None)
 }
 
 /// Where the core executable comes from, in order: `core.binary`, a
@@ -284,6 +300,20 @@ impl Running {
         self.child.try_wait().ok().flatten()
     }
 
+    /// Pid of the core process.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Can the first listener still be reached? (After a duplicate cleanup
+    /// the core that answered readiness may have been the duplicate.)
+    pub async fn listener_alive(&self, port: u16) -> bool {
+        matches!(
+            tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(("127.0.0.1", port))).await,
+            Ok(Ok(_))
+        )
+    }
+
     pub fn last_lines(&self) -> String {
         tail_join(&self.tail)
     }
@@ -420,6 +450,18 @@ mod tests {
     fn listener_ports_follow_the_index() {
         assert_eq!(listener_port(32100, 0), 32100);
         assert_eq!(listener_port(32100, 97), 32197);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn our_core_is_recognized_by_work_dir_or_binary_name() {
+        assert!(is_our_core(
+            "/x/express2api/aps2api-mihomo -d /x/express2api/.aps2api-mihomo -f /x/express2api/.aps2api-mihomo/config.yaml"
+        ));
+        assert!(is_our_core("/usr/bin/mihomo -d /x/express2api/.aps2api-mihomo -f cfg"));
+        assert!(!is_our_core("./aps2api"));
+        assert!(!is_our_core("/usr/bin/mihomo -d /home/u/.config/clash"));
+        assert!(!is_our_core("sh -c grep mihomo"));
     }
 
     #[test]

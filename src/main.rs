@@ -88,9 +88,6 @@ async fn main() {
     });
     let pool = state.ctx.pool.clone();
 
-    // Proxy pool: loads the subscriptions, extracts/starts the embedded
-    // mihomo core in the background; requests go direct until it is up.
-    state.ctx.pool.start();
 
     let protected = Router::new()
         .route("/v1/models", get(oai::list_models))
@@ -118,6 +115,13 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("cannot bind {bind_addr}: {e}"));
     tracing::info!("listening on http://{bind_addr}");
+
+    // Proxy pool: loads the subscriptions, extracts/starts the embedded
+    // mihomo core in the background; requests go direct until it is up.
+    // Started only after the port is bound: a second aps2api instance
+    // fails on the bind above and never gets to spawn a core of its own.
+    pool.start();
+
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await

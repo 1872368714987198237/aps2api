@@ -62,6 +62,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/fetch-mihomo
+        with:
+          asset: mihomo-windows-amd64-compatible-v1.19.36.zip
+          unzip: "true"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: cargo build
@@ -77,6 +81,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/fetch-mihomo
+        with:
+          asset: mihomo-linux-amd64-compatible-v1.19.36.gz
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake perl nasm libclang-dev
       - uses: dtolnay/rust-toolchain@stable
@@ -94,6 +101,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/fetch-mihomo
+        with:
+          asset: mihomo-android-arm64-v8-v1.19.36.gz
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake perl ninja-build libclang-dev
       - name: Set up NDK

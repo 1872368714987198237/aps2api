@@ -20,6 +20,7 @@ use crate::bypass::{self, Extractor, Plan};
 use crate::channels::{EvStream, ExpressClient};
 use crate::config::Config;
 use crate::ir::{ApiError, ErrorKind, Ev, Ir, UpstreamError};
+use crate::nodes::health::Outcome;
 use crate::retry;
 
 /// What the port layer plugs into the pipeline. Streaming methods produce
@@ -37,11 +38,11 @@ pub trait PortEmitter: Send {
 
 pub struct Ctx {
     pub config: Arc<Config>,
+    /// Credential template for the express channel; the transport is
+    /// swapped per attempt through `with_http` (pool node or direct).
     pub express: Option<ExpressClient>,
-    /// Dedicated reqwest client for remote image fetching (redirects off).
-    /// Always present (built unconditionally in AppState::build) — a plain
-    /// field keeps the port handlers panic-free.
-    pub image_client: reqwest::Client,
+    /// Proxy pool (always present; disabled/no-op without nodes.yaml).
+    pub pool: Arc<crate::nodes::NodePool>,
 }
 
 /// Adapter: mpsc receiver as a `Stream` for `Body::from_stream`.
@@ -71,6 +72,39 @@ impl Ctx {
                 "express channel is not configured: fill in `express.api_key` in config.yaml",
             )
         })
+    }
+
+    /// Client for remote image fetching: through a pool node when the pool
+    /// is up, otherwise the direct/socks5 route. Redirects are off on every
+    /// route (images.rs rechecks each hop, §9.3).
+    pub fn image_client(&self) -> reqwest::Client {
+        self.pool.any_client()
+    }
+
+    /// Route for one upstream attempt (pool node or direct); retries pass
+    /// the nodes already tried so they leave through another one.
+    pub fn route(&self, tried: &[usize]) -> crate::nodes::Route {
+        self.pool.route(tried)
+    }
+
+    /// Express client bound to `route`'s transport.
+    fn express_on(&self, route: &crate::nodes::Route) -> Result<ExpressClient, ApiError> {
+        self.client().map(|c| c.with_http(route.client()))
+    }
+}
+
+/// What an upstream failure says about the node that carried it.
+fn outcome_of(e: &UpstreamError) -> crate::nodes::health::Outcome {
+    use crate::nodes::health::Outcome;
+    match e.kind {
+        ErrorKind::Transport => Outcome::Failed,
+        // Rate limits follow the exit IP: a strike against the node.
+        ErrorKind::RateLimit => Outcome::Degraded { strike: true },
+        // Google-side server errors say little about the node.
+        ErrorKind::Server => Outcome::Degraded { strike: false },
+        ErrorKind::Auth | ErrorKind::Project | ErrorKind::Invalid | ErrorKind::NotFound => {
+            Outcome::Neutral
+        }
     }
 }
 
@@ -319,8 +353,9 @@ pub async fn run_stream(
 ) -> mpsc::Receiver<Result<Bytes, std::convert::Infallible>> {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
     let cfg = ctx.config.clone();
-    // Resolve to an OWNED client: the spawned pump must not borrow ctx.
+    // Resolve to OWNED handles: the spawned pump must not borrow ctx.
     let client_owned = ctx.client().cloned();
+    let pool = ctx.pool.clone();
     let model = ir.model.clone();
     let bypass = ir.bypass;
     let mut bx = arm_bypass(bypass, &mut body, &model, ir.stream);
@@ -347,6 +382,8 @@ pub async fn run_stream(
         };
         let mut attempt: u32 = 0; // retries used so far
         let mut emitted = false;
+        // Pool nodes already tried by this request: a retry never reuses one.
+        let mut tried: Vec<usize> = Vec::new();
         // Gateway-own pre-upstream cost (owner request 2026-08-30): request
         // received → dispatched. Measured once on the first attempt — a retry
         // would fold its backoff wait in and stop meaning anything.
@@ -357,6 +394,18 @@ pub async fn run_stream(
             if prep_us.is_none() {
                 prep_us = Some(started.saturating_duration_since(received_at).as_micros() as u64);
             }
+            // Proxy pool route for THIS attempt (node or direct).
+            let route = pool.route(&tried);
+            if let Some(i) = route.node() {
+                tried.push(i);
+            }
+            tracing::info!(
+                model = %model,
+                route = %route.label(),
+                attempt,
+                "upstream route"
+            );
+            let mut ttfb_ms: Option<u64> = None;
             // Stream-summary bookkeeping (owner request 2026-08-30), per
             // attempt like the clock: when the first token landed and how
             // many output tokens the usage trailer reported.
@@ -368,7 +417,8 @@ pub async fn run_stream(
             // Guarded by the disconnect watch: a client that cancels during
             // dialing/TLS must not leave a request running upstream (quota red
             // line). Dropping the start future cancels the in-flight request.
-            let start_fut = client.start(body.clone(), &model, true);
+            let attempt_client = client.with_http(route.client());
+            let start_fut = attempt_client.start(body.clone(), &model, true);
             let started_stream = match unless_disconnected(&tx, start_fut).await {
                 Some(v) => v,
                 None => {
@@ -379,6 +429,7 @@ pub async fn run_stream(
             let mut stream = match started_stream {
                 Ok(s) => s,
                 Err(e) => {
+                    route.report(outcome_of(&e), None);
                     if !emitted && e.retryable() && attempt < cfg.retry.max {
                         attempt += 1;
                         log_retry(
@@ -416,6 +467,7 @@ pub async fn run_stream(
                     return;
                 }
                 Err(WaitFail::Budget) => {
+                    route.report(Outcome::Failed, None);
                     if !emitted && attempt < cfg.retry.max {
                         attempt += 1;
                         log_retry(
@@ -459,10 +511,11 @@ pub async fn run_stream(
             if let Some(ev) = &first {
                 if !matches!(ev, Ev::Error(_)) {
                     first_token_at = Some(Instant::now());
+                    ttfb_ms = Some(started.elapsed().as_millis() as u64);
                     tracing::info!(
                         model = %model,
                         prep_us = prep_us.unwrap_or_default(),
-                        ttfb_ms = started.elapsed().as_millis() as u64,
+                        ttfb_ms = ttfb_ms.unwrap_or_default(),
                         "upstream first response"
                     );
                 }
@@ -472,6 +525,7 @@ pub async fn run_stream(
             loop {
                 let Some(ev) = next else {
                     // Upstream closed the stream normally.
+                    route.report(Outcome::Clean, ttfb_ms);
                     if let Some(x) = bx.as_mut() {
                         let rest = finish_bypass(x);
                         if !rest.is_empty() {
@@ -530,6 +584,7 @@ pub async fn run_stream(
                     return;
                 };
                 if let Ev::Error(e) = ev {
+                    route.report(outcome_of(&e), ttfb_ms);
                     if !emitted && e.retryable() && attempt < cfg.retry.max {
                         attempt += 1;
                         log_retry(
@@ -606,7 +661,9 @@ pub async fn run_nonstream(
     mut em: Box<dyn PortEmitter>,
 ) -> Result<Value, UpstreamError> {
     let cfg = ctx.config.clone();
-    let client = ctx.client().map_err(|e| UpstreamError {
+    // Credentials must exist (clear 400 instead of a dial); the transport
+    // is chosen per attempt below.
+    ctx.client().map_err(|e| UpstreamError {
         kind: ErrorKind::Invalid,
         status: Some(400),
         message: e.message,
@@ -616,6 +673,8 @@ pub async fn run_nonstream(
     let mut cancel_guard = CancelGuard::new(&model);
     let mut attempt: u32 = 0;
     let mut emitted = false;
+    // Pool nodes already tried by this request: a retry never reuses one.
+    let mut tried: Vec<usize> = Vec::new();
     // Gateway-own pre-upstream cost: request received → dispatched, measured
     // once on the first attempt (a retry would fold its backoff wait in).
     let mut prep_us: Option<u64> = None;
@@ -625,9 +684,27 @@ pub async fn run_nonstream(
         if prep_us.is_none() {
             prep_us = Some(started.saturating_duration_since(received_at).as_micros() as u64);
         }
+        // Proxy pool route for THIS attempt (node or direct).
+        let route = ctx.route(&tried);
+        if let Some(i) = route.node() {
+            tried.push(i);
+        }
+        tracing::info!(
+            model = %model,
+            route = %route.label(),
+            attempt,
+            "upstream route"
+        );
+        let client = ctx.express_on(&route).map_err(|e| UpstreamError {
+            kind: ErrorKind::Invalid,
+            status: Some(400),
+            message: e.message,
+        })?;
+        let mut ttfb_ms: Option<u64> = None;
         let mut stream = match client.start(body.clone(), &model, false).await {
             Ok(s) => s,
             Err(e) => {
+                route.report(outcome_of(&e), None);
                 if !emitted && e.retryable() && attempt < cfg.retry.max {
                     attempt += 1;
                     log_retry(
@@ -649,6 +726,7 @@ pub async fn run_nonstream(
         let first = match tokio::time::timeout(retry::LONG_RESPONSE_BUDGET, stream.next()).await {
             Ok(v) => v,
             Err(_) => {
+                route.report(Outcome::Failed, None);
                 if !emitted && attempt < cfg.retry.max {
                     attempt += 1;
                     log_retry(
@@ -679,10 +757,11 @@ pub async fn run_nonstream(
         // replies carry a time-to-first-event reading.
         if let Some(ev) = &first {
             if !matches!(ev, Ev::Error(_)) {
+                ttfb_ms = Some(started.elapsed().as_millis() as u64);
                 tracing::info!(
                     model = %model,
                     prep_us = prep_us.unwrap_or_default(),
-                    ttfb_ms = started.elapsed().as_millis() as u64,
+                    ttfb_ms = ttfb_ms.unwrap_or_default(),
                     "upstream first response"
                 );
             }
@@ -690,6 +769,7 @@ pub async fn run_nonstream(
         let mut next = first;
         loop {
             let Some(ev) = next else {
+                route.report(Outcome::Clean, ttfb_ms);
                 if let Some(x) = bx.as_mut() {
                     let rest = finish_bypass(x);
                     if !rest.is_empty() {
@@ -700,6 +780,7 @@ pub async fn run_nonstream(
                 return Ok(em.take_result());
             };
             if let Ev::Error(e) = ev {
+                route.report(outcome_of(&e), ttfb_ms);
                 if !emitted && e.retryable() && attempt < cfg.retry.max {
                     attempt += 1;
                     log_retry(

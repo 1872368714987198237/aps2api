@@ -118,16 +118,19 @@ async fn handle_chat(
     received_at: Instant,
 ) -> Result<Response, ApiError> {
     let mut ir = parse::parse(body)?;
-    // Routing: `bypass-<model>` → tool-call bypass, bare name → normal.
-    let (name, bypass) = router::resolve(&state.models, &ir.model)?;
-    ir.model = name;
-    ir.bypass = bypass;
+    // Routing: `bypass-<model>` → tool-call bypass, `<model>-search` →
+    // Google Search grounding, bare name → normal.
+    let resolved = router::resolve(&state.models, &ir.model)?;
+    ir.model = resolved.name;
+    ir.bypass = resolved.bypass;
+    ir.search = resolved.search;
 
     let profile = modelcaps::profile(&ir.model);
 
     // Fetch remote http(s) images inline before building the payload (§9.3).
-    let proxied = state.config.socks5.is_some();
-    crate::images::fetch_remote_parts(&state.ctx.image_client, proxied, &mut ir.contents).await;
+    let proxied = state.config.socks5.is_some() || state.ctx.pool.ready();
+    let image_client = state.ctx.image_client();
+    crate::images::fetch_remote_parts(&image_client, proxied, &mut ir.contents).await;
 
     let payload = rewrite::build_request(
         &mut ir,
@@ -140,6 +143,7 @@ async fn handle_chat(
         model = %ir.model,
         stream = ir.stream,
         bypass = ir.bypass,
+        search = ir.search,
         "chat completion"
     );
 

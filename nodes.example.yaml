@@ -1,0 +1,44 @@
+# aps2api proxy pool — copy to nodes.yaml next to the binary.
+# Delete nodes.yaml (or leave `subscriptions` empty) and every upstream
+# request goes out directly, exactly as before.
+#
+# The binary embeds the mihomo core (no extra download). Each node gets its
+# own local listener; every request — and every retry — is routed through a
+# different healthy node. Nothing else is stored on disk: health lives in
+# memory and is rebuilt from the first probe round after a restart.
+
+subscriptions:
+  # Each entry: a URL string, or a mapping with per-source options.
+  - "https://airport-a.example/link/xxxx?clash=3&extend=1"
+  - url: "https://airport-b.example/api/v1/client/subscribe?token=xxxx"
+    skip_cert_verify: true   # the host's certificate is expired / self-signed
+    # user_agent: "clash.meta/1.19.36"   # default: a Clash-family UA (panels answer in Clash YAML)
+
+# Re-download the subscriptions every N seconds (0 = only at startup).
+# A changed node set restarts the core once in-flight requests have drained.
+refresh: 3600
+
+health:
+  interval: 600            # probe every node every N seconds
+  timeout: 8               # per-probe timeout
+  url: "https://www.gstatic.com/generate_204"
+  concurrency: 4           # probes in parallel (nodes flap under bursts; keep low)
+  cold_secs: 300           # first bench duration; doubles on each re-entry
+  cold_max_secs: 7200      # bench cap
+  failures: 3              # consecutive failed requests before a node is benched
+  probe_failures: 2        # consecutive failed probes before a node is benched
+  min_healthy: 3           # always rotate at least this many nodes when they exist
+
+core:
+  base_port: 32100         # node i listens on 127.0.0.1:(base_port + i)
+  controller: "127.0.0.1:39090"   # mihomo external controller (diagnostics); "" = off
+  # binary: "/path/to/mihomo"     # use an external core instead of the embedded one
+
+filter:
+  # Drop nodes whose name contains any of these (airports insert
+  # "remaining traffic / expires / website" pseudo-nodes).
+  exclude_keywords: [流量, 重置, 到期, 过期, 官网, 网址, 防失联, 订阅, 剩余, 距离, 邮箱, 客服, 电报, 频道, 公告, 通知, 建议, 维护, 故障, 发布, 体验, 更新, 请联系, 请访问]
+  # When non-empty, keep ONLY names containing one of these:
+  include_keywords: []
+  # Drop nodes whose server is one of these (on top of loopback / placeholder checks):
+  exclude_servers: []

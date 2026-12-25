@@ -158,6 +158,16 @@ impl Config {
     }
 }
 
+/// Directory the binary lives in (fallback: CWD) — home of config.yaml,
+/// model.json, nodes.yaml and the extracted mihomo core.
+pub fn data_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 fn resolve_data_file(name: &str) -> Result<PathBuf, String> {
     if let Some(dir) = std::env::current_exe()
         .ok()

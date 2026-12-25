@@ -17,3 +17,10 @@ docs/
 # Locally unpacked release archives (a real config.yaml may have been copied
 # in; never committed)
 /aps2api-v*/
+
+# Embedded mihomo core: downloaded per platform by CI, never committed
+third_party/
+nodes.yaml
+.aps2api-mihomo
+.aps2api-mihomo.id
+.aps2api-mihomo/

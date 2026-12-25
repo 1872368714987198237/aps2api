@@ -66,15 +66,7 @@ fn express_tls() -> Result<rustls::ClientConfig, String> {
 }
 
 fn client_builder(cfg: &Config) -> Result<reqwest::ClientBuilder, String> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        // Never touch HTTP(S)_PROXY env vars: config.yaml is the single
-        // source of truth for outbound routing (spec §1.4).
-        .no_proxy()
-        // Takes the bare ClientConfig: the builder wraps it in its own
-        // Option before downcasting (passing Some() breaks the downcast and
-        // the build fails with "Unknown TLS backend").
-        .tls_backend_preconfigured(express_tls()?);
+    let mut builder = base_client_builder()?;
     if let Some(url) = &cfg.socks5 {
         let resolved = proxied_url(url);
         let p = reqwest::Proxy::all(&resolved)
@@ -84,20 +76,125 @@ fn client_builder(cfg: &Config) -> Result<reqwest::ClientBuilder, String> {
     Ok(builder)
 }
 
-/// reqwest client for the express channel.
-pub fn build_express_client(cfg: &Config) -> Result<reqwest::Client, String> {
-    client_builder(cfg)?
-        .build()
-        .map_err(|e| format!("failed to build express client: {e}"))
+/// The shared client skeleton: explicit rustls config, 30s connect
+/// timeout, env proxies ignored. The express/image clients add the
+/// configured socks5 on top; pool nodes add their local HTTP proxy instead.
+pub(crate) fn base_client_builder() -> Result<reqwest::ClientBuilder, String> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        // Never touch HTTP(S)_PROXY env vars: config.yaml is the single
+        // source of truth for outbound routing (spec §1.4).
+        .no_proxy()
+        // Takes the bare ClientConfig: the builder wraps it in its own
+        // Option before downcasting (passing Some() breaks the downcast and
+        // the build fails with "Unknown TLS backend").
+        .tls_backend_preconfigured(express_tls()?))
 }
 
-/// Dedicated reqwest client for remote image fetching (spec §9.3): redirects
-/// must be followed MANUALLY so every hop gets an SSRF recheck.
-pub fn build_image_client(cfg: &Config) -> Result<reqwest::Client, String> {
+/// Client that accepts ANY server certificate. Only for subscription
+/// sources marked `skip_cert_verify` (hosts with expired / self-signed
+/// certificates). reqwest's own `tls_danger_accept_invalid_certs` is ignored
+/// next to a preconfigured TLS config (verified in reqwest 0.13.4's
+/// `client.rs`: `TlsBackend::BuiltRustls` is passed through as-is), so the
+/// verifier is swapped here.
+pub(crate) fn insecure_client_builder() -> Result<reqwest::ClientBuilder, String> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(rustls::ALL_VERSIONS)
+        .map_err(|e| format!("rustls protocol versions: {e}"))?;
+    let mut tls = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerifier))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .no_proxy()
+        .tls_backend_preconfigured(tls))
+}
+
+/// Connect timeout for pool nodes: the local listener answers at once, the
+/// node behind it may hang on its own dial — a dead node must not eat the
+/// whole first-response budget before the retry moves on.
+pub const NODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Client whose every request leaves through the pool node listening on
+/// `127.0.0.1:port` (mihomo mixed inbound pinned to that node).
+pub fn node_client(port: u16) -> Result<reqwest::Client, String> {
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+        .map_err(|e| format!("invalid node proxy url: {e}"))?;
+    base_client_builder()?
+        .proxy(proxy)
+        .connect_timeout(NODE_CONNECT_TIMEOUT)
+        // Same reason as the direct client: image hops are rechecked one
+        // by one, so no automatic redirects on any route.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("failed to build node client: {e}"))
+}
+
+/// Certificate verifier that accepts everything (see `insecure_client_builder`).
+/// Signature checks are skipped as well: the handshake still completes
+/// because rustls only needs the verifier's assertion, not a real check.
+#[derive(Debug)]
+struct NoVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for NoVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::pki_types::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::pki_types::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        use rustls::SignatureScheme as S;
+        vec![
+            S::RSA_PKCS1_SHA256,
+            S::ECDSA_NISTP256_SHA256,
+            S::RSA_PKCS1_SHA384,
+            S::ECDSA_NISTP384_SHA384,
+            S::RSA_PKCS1_SHA512,
+            S::ECDSA_NISTP521_SHA512,
+            S::RSA_PSS_SHA256,
+            S::RSA_PSS_SHA384,
+            S::RSA_PSS_SHA512,
+            S::ED25519,
+        ]
+    }
+}
+
+/// The non-pool route: configured socks5 or direct. Shared by the express
+/// channel (Vertex never redirects) and remote image fetching, where
+/// redirects must be followed MANUALLY so every hop gets an SSRF recheck
+/// (spec §9.3) — hence redirects are off here.
+pub fn build_direct_client(cfg: &Config) -> Result<reqwest::Client, String> {
     client_builder(cfg)?
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("failed to build image client: {e}"))
+        .map_err(|e| format!("failed to build the direct client: {e}"))
 }
 
 #[cfg(test)]
@@ -119,21 +216,27 @@ mod tests {
     #[test]
     fn authenticated_socks5_url_is_accepted_by_both_clients() {
         let cfg = cfg_with_socks(Some("socks5://user:pass@10.0.0.1:1080"));
-        assert!(build_express_client(&cfg).is_ok());
-        assert!(build_image_client(&cfg).is_ok());
+        assert!(build_direct_client(&cfg).is_ok());
     }
 
     #[test]
     fn socks5h_form_is_accepted() {
         let cfg = cfg_with_socks(Some("socks5h://127.0.0.1:7890"));
-        assert!(build_express_client(&cfg).is_ok());
+        assert!(build_direct_client(&cfg).is_ok());
     }
 
     #[test]
     fn direct_clients_build_without_proxy() {
         let cfg = cfg_with_socks(None);
-        assert!(build_express_client(&cfg).is_ok());
-        assert!(build_image_client(&cfg).is_ok());
+        assert!(build_direct_client(&cfg).is_ok());
+    }
+
+    #[test]
+    fn node_and_insecure_clients_build() {
+        assert!(node_client(32100).is_ok());
+        assert!(node_client(0).is_ok());
+        assert!(insecure_client_builder().is_ok());
+        assert!(base_client_builder().unwrap().build().is_ok());
     }
 
     #[test]

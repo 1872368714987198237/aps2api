@@ -2,7 +2,7 @@
 
 > 给下一次 compact 之后的自己：**先读完这份，再读 README.md，再动代码。**
 > 这份文档只记"不看代码就想不起来的事"：环境、红线、决定、协议细节、踩坑、流程。
-> 最后更新：2026-12-17，对应 main `429c7b6`，版本 0.8.0（未打 tag）。
+> 最后更新：2026-12-25（北京时间），版本 0.9.0（未打 tag）。
 
 ---
 
@@ -132,7 +132,7 @@ curl -s -H "Authorization: Bearer <本地口令>" http://127.0.0.1:2156/v1/model
    unzip -o -q a.zip -d bin && cp bin/aps2api ~/express2api/aps2api && chmod +x ~/express2api/aps2api
    ```
    然后本机起服务打 `/health` + `/v1/models` 确认 config 能加载（不发上游），kill 掉。
-6. **发版**：`git tag v0.8.0 && git push origin v0.8.0` 触发 `release.yml`（校验 tag == Cargo.toml 版本，出 strip 过的三平台正式包，android 包约 15MB）。**0.8.0 还没打 tag**，用户没要求；加新功能时版本号要同步改 `Cargo.toml`。
+6. **发版**：`git tag v0.9.0 && git push origin v0.9.0` 触发 `release.yml`（校验 tag == Cargo.toml 版本，出 strip 过的三平台正式包，内嵌 mihomo 后 android 包约 40MB）。**0.9.0 还没打 tag**，用户没要求；加新功能时版本号要同步改 `Cargo.toml`。
 
 CI 产物名：`aps2api-debug-aarch64-linux-android`（手机）、`aps2api-debug-x86_64-unknown-linux-gnu`、`aps2api-debug-x86_64-pc-windows-msvc`。NDK r27c + cargo-ndk 4.1.2 在 workflow 里钉死。
 
@@ -140,10 +140,32 @@ CI 产物名：`aps2api-debug-aarch64-linux-android`（手机）、`aps2api-debu
 
 ## 8. 当前状态与待办
 
-- main = `429c7b6`，CI run 49829052454 全绿；`~/express2api/aps2api` 就是这一版。
-- 用户下一步：**加新功能**（compact 后会具体说）。先问清需求再动手；按 §7 流程走。
-- 可选：删 `~/express2api/aps2api.v0.7.0.bak`；用户要求时再打 `v0.8.0`。
+- 0.9.0 新增两件事：**代理池**（`nodes.yaml` + 内嵌 mihomo，见 §10）和 **`-search` 模型尾缀**（§11）。CI 状态与手机上部署的版本以实际为准。
+- 待用户验证：节点池在无 VPN、中国大陆网络下的真实表现（ Reality 节点在 VPN 开着时全部握手失败，需关掉 VPN 再看）；`-search` 在 4 个 Gemini 4 模型上是否都接受 `googleSearch`。
+- 可选：删 `~/express2api/aps2api.v0.7.0.bak`；用户要求时再打 `v0.9.0`。
 - 已知未验证项：`xhigh` 在 neon/hydrogen 上的真实表现、`bypass-` 在长文（>65536 token）下的表现——都只能用户实测。
+
+---
+
+## 10. 代理池（0.9.0）
+
+- 入口 `src/nodes/`：`cfg.rs`（nodes.yaml）→ `subs.rs`（拉订阅、只取 `proxies:`、过滤/去重/身份哈希）→ `core.rs`（生成 mihomo 配置、解压内嵌核心、拉子进程、就绪探测）→ `health.rs`（统计/打分/轮换/冷宫）→ `mod.rs`（`NodePool`：`route(exclude)`、supervisor、probe loop、`/nodes`）。
+- 请求路径：`pipeline.rs` 每次尝试 `ctx.route(&tried)` 拿一个 `Route`（节点或 direct），`client.with_http(route.client())` 换传输层，结束时 `route.report(outcome, ttfb_ms)`；重试把试过的节点传进去，绝不重复。
+- 节点 i 监听 `127.0.0.1:(base_port+i)`，mihomo `listeners[].proxy` 直指该节点（已在真机验证可用）。
+- 二进制内嵌：`build.rs` 把 `third_party/mihomo.bin.gz` 塞进 `OUT_DIR`，CI 各平台 job 用 `.github/actions/fetch-mihomo` 下载（mihomo **v1.19.36**：android-arm64-v8 / linux-amd64-compatible / windows-amd64-compatible）。没这个文件也能编译，运行时找 `mihomo` 同目录文件或 `core.binary`。
+- **Android 必须用 android-arm64 资产**（cgo/NDK 构建，走 bionic 解析 DNS）；静态 linux-arm64 版在 Termux 里可能解析不了域名。
+- 用户机场：两个订阅（一个 ss/vmess 为主，一个 vless 为主），第二个的证书**已过期**，`nodes.yaml` 里用 `skip_cert_verify: true`。两个订阅都带“剩余流量/套餐到期”伪节点，靠 `exclude_keywords` + 占位 server 过滤。
+- 实测（VPN 开着）：并行 3 个探测时 54/98 节点通；并行 10 个会掉到 48。所以 `health.concurrency` 默认 4。
+- **输出红线**：mihomo 日志、订阅 YAML、节点名一律**不得原样打印到会话里**（节点名含国家/地区，用户说过有审查）。只能输出计数/分类。sed 的 `[^[:print:]]` 在本机不屏蔽 CJK/emoji，别用它“打码”。
+- 杀 mihomo：`pkill -x mihomo` 在本机无效，`pkill -f 'mihomo -d'` 会把当前 shell 一起杀掉；正确做法是扫 `/proc/*/cmdline` 找 `^\./mihomo` 再 kill。
+
+---
+
+## 11. `-search` 模型尾缀（0.9.0）
+
+- 三形态：原名 / `bypass-<m>` / `<m>-search`；`bypass-<m>-search` → 404（互斥）。`router::split_model_name` 返回 `Split{name,bypass,search}`，`resolve` 返回 `Resolved`。
+- 请求：`rewrite::build_request` 在 `ir.search` 时加 `tools: [{"googleSearch": {}}]`（官方 discovery 文档 `Tool.googleSearch`，用户给的参考项目 gzzhongqi/vertex2openai 用 SDK 的 `types.Tool(google_search=...)`，同一件事）。
+- 响应：`channels::extract_gemini` 把 `candidates[].groundingMetadata` 变成 `Ev::Grounding(Value)`；OAI 端口转成 `annotations`（`url_citation`，字节偏移→字符偏移，流式在 finish chunk 前单独发一个 delta.annotations），Gemini 端口原样透传。
 
 ---
 
@@ -157,4 +179,7 @@ CI 产物名：`aps2api-debug-aarch64-linux-android`（手机）、`aps2api-debu
 - Rust 原始字符串以 `"` 结尾时 `r#"…"#` 会把那个引号吃成分界符 → 用 `serde_json::to_string` 构造。
 - `collapse` 的重叠长度按**字节**算（"of the story" 是 12 字节），写断言前先数一遍。
 - 配置文件可能是 CRLF 混用；迁移脚本先 `sub(/\r$/, "")`。
-- `gh run view --log-failed` 在 run 未完成时只有一行提示，别当成"没错误"。
+- `gh run view --log-failed` 在 run 未完成时只有一行提示，别当成“没错误”。
+- reqwest 0.13.4：`tls_backend_preconfigured` 给了 `BuiltRustls` 后，`tls_danger_accept_invalid_certs` 被忽略（client.rs 里 BuiltRustls 原样透传），要跳过证书校验必须自己塞 `ServerCertVerifier`（httpx.rs `NoVerifier`）。另外 `danger_accept_invalid_certs` 已 deprecated，用了会被 `-D warnings` 打死，要用 `tls_danger_accept_invalid_certs`。
+- `if let Some(run) = guard.as_mut() { ... *guard = None; }` 编不过（Option<&mut> 临时值活到块尾），要先取出信息再在块外赋值。
+- mihomo 的 `listeners[].proxy` 填的必须是 `proxies[].name` 的**原样字符串**；订阅里名字可能带引号/冒号，必须用 YAML 解析器取值，不能用 awk 切字符串。

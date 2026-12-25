@@ -30,13 +30,23 @@ then streams the response back in the client's protocol.
   family default), and a full safety block (`BLOCK_NONE`) is injected on
   every request. The system prompt is always forwarded as `systemInstruction`.
 - **Model routing built from `model.json`** — every listed model is exposed
-  twice: `gemini-4-argon` (normal) and `bypass-gemini-4-argon` (tool-call
-  bypass). Both endpoints honor both names.
+  three times: `gemini-4-argon` (normal), `bypass-gemini-4-argon` (tool-call
+  bypass) and `gemini-4-argon-search` (Google Search grounding). Both
+  endpoints honor all three names; bypass and search are mutually exclusive.
 - **Tool-call bypass (anti-truncation)** — on a `bypass-` alias the model
   delivers its whole reply through one synthetic function call instead of the
   prose stream, and the gateway turns the argument back into normal text.
   The argument streams incrementally (`streamFunctionCallArguments` →
   `partialArgs` pieces), so a bypass stream is a real stream.
+- **Google Search grounding (`-search`)** — the official `googleSearch` tool
+  is added to the request; citations come back as OpenAI `annotations`
+  (`url_citation`) on the OAI endpoint and as `groundingMetadata` on the
+  Gemini endpoint.
+- **Proxy pool with an embedded core** — optional `nodes.yaml` lists airport
+  subscriptions; the binary carries a mihomo core, gives every node its own
+  local listener, rotates requests (and retries) over the healthiest nodes,
+  probes them periodically and benches the ones that keep failing. Without
+  `nodes.yaml` nothing changes: every request goes out directly.
 - **Multimodal input** — text + images (base64 data URLs, or remote http(s)
   images fetched server-side with SSRF protection).
 - **Thought transparency** — reasoning comes back as `reasoning_content` on
@@ -101,6 +111,51 @@ Thinking levels per model follow the official table (Gemini 4 Neon /
 Hydrogen take `xhigh`; Argon and Carbon top out at `high`; no Gemini 4 model
 takes `minimal`).
 
+## Proxy pool (`nodes.yaml`)
+
+Optional. Copy [nodes.example.yaml](nodes.example.yaml) to `nodes.yaml` next
+to the binary and list your airport subscriptions; the upstream traffic of
+both endpoints then leaves through those nodes. No file (or an empty
+`subscriptions`) = every request goes out directly, exactly as before.
+
+- **Core**: the binary embeds [mihomo](https://github.com/MetaCubeX/mihomo)
+  (fetched per platform by CI, pinned v1.19.36). It is extracted once next to
+  the binary (`.aps2api-mihomo`) and run as a child process; a `mihomo`
+  executable placed next to aps2api, or `core.binary`, overrides it.
+- **One listener per node**: the generated config gives node *i* a `mixed`
+  inbound on `127.0.0.1:(base_port+i)` pinned to that node (mihomo's
+  listener `proxy` field), so the pool routes a request simply by choosing
+  the port it dials. Nothing from the subscriptions is trusted beyond the
+  `proxies:` entries — no rules, groups or DNS settings are used, and no
+  GeoIP data is ever downloaded.
+- **Rotation**: every upstream attempt — including every retry — is routed
+  through another node. Candidates are ranked by an EWMA of request outcomes
+  (clean = 1, 429/5xx = 0.5, transport failure = 0), the latest probe, latency
+  and current load; the pick rotates over the best tier (at least
+  `min_healthy` nodes), so proven-clean nodes stay at the top while noisy ones
+  sink. Retries never reuse a node this request already tried.
+- **Health probes**: every `health.interval` seconds (default 600, plus right
+  after the core comes up) each node fetches `health.url` through its own
+  listener with bounded concurrency; a pass updates its latency, two
+  consecutive failures bench it.
+- **Cold palace (benching)**: `failures` consecutive failed requests (or
+  `probe_failures` failed probes) bench a node for `cold_secs`, doubling on
+  each re-entry up to `cold_max_secs`. A passing probe releases first- and
+  second-time offenders early; third-time offenders serve the full term.
+  While benched a node is never picked. If no node can serve a request the
+gateway falls back to the direct connection and says so in the log.
+- **Subscriptions** are re-fetched every `refresh` seconds; a changed node set
+  restarts the core once in-flight requests have drained. Info pseudo-nodes
+  ("remaining traffic", "expires on" …), placeholder servers, unknown
+  proxy types and duplicates are dropped. A source whose certificate does
+  not verify can be accepted with `skip_cert_verify: true`.
+- **`GET /nodes`** shows every node with its state, score, success rate,
+  latency, bench and counters. Log lines to look for: `proxy pool ready`,
+  `upstream route` (per attempt: `node #i` or `direct`), `node health round`,
+  `node benched`, `no pool node can serve this request`.
+- Nothing is persisted: health lives in memory and is rebuilt by the first
+  probe round after a restart.
+
 ## Model routing
 
 `model.json` is the alias table:
@@ -114,10 +169,28 @@ takes `minimal`).
 
 - `gemini-4-argon` → normal generation. `bypass-gemini-4-argon` (or
   `bypass/gemini-4-argon`) → the same model through the tool-call bypass.
+  `gemini-4-argon-search` → the same model with Google Search grounding.
+- `bypass-` and `-search` are mutually exclusive: `bypass-gemini-4-argon-search`
+  is a 404 (the bypass delivers text through a tool call; grounding needs a
+  tool of its own).
 - `alias_map` renames a client-facing name **before** routing, so
-  `bypass-gpt-4o` works too.
+  `bypass-gpt-4o` and `gpt-4o-search` work too.
 - Anything else is a 404 (`model … is not in model.json`).
-- `/v1/models` and `/v1beta/models` list every entry and its `bypass-` alias.
+- `/v1/models` and `/v1beta/models` list every entry with its `bypass-` and
+  `-search` aliases.
+
+## Google Search grounding (`-search`)
+
+A `<model>-search` request gets `tools: [{"googleSearch": {}}]` — the
+official Vertex grounding tool (REST v1 `Tool.googleSearch`); nothing else
+about the request changes. The response's `groundingMetadata` is surfaced as:
+
+- **OpenAI endpoint**: `message.annotations` / streamed `delta.annotations`
+  of type `url_citation` (`url`, `title`, `start_index`, `end_index`), built
+  from `groundingSupports` with Vertex's byte offsets converted to character
+  offsets; chunks without supports are cited over the whole message.
+- **Gemini endpoint**: `candidates[0].groundingMetadata` passed through as-is
+  (streamed as its own chunk, as Google does).
 
 ## Tool-call bypass (anti-truncation)
 
@@ -165,15 +238,17 @@ upstream wants either the full thought context or none of it.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/health` | liveness probe, no auth |
-| GET | `/v1/models` | OpenAI-style model list (`model.json` entries + `bypass-` aliases) |
+| GET | `/nodes` | proxy-pool state: node list with health, scores, benches |
+| GET | `/v1/models` | OpenAI-style model list (`model.json` entries + `bypass-` / `-search` aliases) |
 | POST | `/v1/chat/completions` | OpenAI chat completions, `stream: true/false` |
 | GET | `/v1beta/models` | Gemini-style model list |
 | GET | `/v1beta/models/{model}` | single model info |
 | POST | `/v1beta/models/{model}:generateContent` | Gemini generate (JSON) |
 | POST | `/v1beta/models/{model}:streamGenerateContent` | Gemini streaming (SSE; `?alt=sse` accepted and ignored) |
 
-`{model}` may carry the `bypass-` prefix on both endpoints, e.g.
-`/v1beta/models/bypass-gemini-4-argon:streamGenerateContent`.
+`{model}` may carry the `bypass-` prefix or the `-search` suffix on both
+endpoints, e.g. `/v1beta/models/bypass-gemini-4-argon:streamGenerateContent`
+or `/v1beta/models/gemini-4-argon-search:generateContent`.
 
 Auth for every endpoint except `/health`: `Authorization: Bearer <api_key>`
 or `x-goog-api-key: <api_key>`.
@@ -210,14 +285,17 @@ Notes:
 ```
 aps2api/
 ├── Cargo.toml
+├── build.rs                        # embeds third_party/mihomo.bin.gz when CI fetched it
 ├── config.example.yaml              # commented config template
+├── nodes.example.yaml              # proxy-pool template (subscriptions, health, core)
 ├── model.json                       # default model list (models + alias_map)
+├── .github/actions/fetch-mihomo/    # per-platform mihomo download for the build jobs
 ├── .github/workflows/ci.yml         # fmt (committed back) / clippy / test + three-platform debug builds
 ├── .github/workflows/release.yml    # tag-triggered three-platform release packaging
 ├── .github/workflows/debug-build.yml # manual three-platform debug artifacts
 └── src/
     ├── main.rs                      # boot: load config + model list, axum serve, route assembly
-    ├── app.rs                       # AppState assembly: config + model list + outbound clients
+    ├── app.rs                       # AppState assembly: config + model list + clients + pool
     ├── auth.rs                      # local API key middleware (Bearer / x-goog-api-key)
     ├── bypass.rs                    # tool-call bypass: tool declaration, instruction, incremental argument extraction
     ├── config.rs                    # config.yaml / model.json loading and validation
@@ -226,18 +304,24 @@ aps2api/
     │   ├── mod.rs                   # /v1beta dispatch: %2F decode, routing, routes
     │   ├── parse.rs                 # Gemini request normalization -> ir (§10.2)
     │   └── emit.rs                  # events -> SSE chunks / aggregated response (§10.3)
-    ├── httpx.rs                     # outbound reqwest clients, socks5h, explicit rustls config
+    ├── httpx.rs                     # outbound reqwest clients, socks5h, explicit rustls config, node clients
     ├── images.rs                    # remote image fetch with SSRF protection (§9.3)
     ├── ir.rs                        # internal representation + unified event stream (§4)
     ├── modelcaps.rs                 # model capability profiles: thinking levels (§3)
+    ├── nodes/
+    │   ├── mod.rs                   # NodePool: routes, supervisor (load/start/restart), probe loop, /nodes
+    │   ├── cfg.rs                   # nodes.yaml schema + validation
+    │   ├── subs.rs                  # subscription fetch + Clash `proxies` parsing, filtering, dedupe
+    │   ├── core.rs                  # mihomo config builder, embedded binary, process lifecycle
+    │   └── health.rs                # node stats, scoring, rotation, benching
     ├── oai/
     │   ├── mod.rs                   # /v1 routes: model list + chat completions (§9)
     │   ├── parse.rs                 # OAI request -> ir (§9.2)
     │   └── emit.rs                  # events -> OAI SSE chunks / chat.completion JSON (§9.4)
-    ├── pipeline.rs                  # retry loop: emitted guard, budgets, heartbeats, disconnect (§12)
+    ├── pipeline.rs                  # retry loop: per-attempt pool route, emitted guard, budgets, heartbeats, disconnect (§12)
     ├── retry.rs                     # backoff/fixed waits + SSE keep-alive heartbeats (§12.4)
-    ├── rewrite.rs                   # outbound request rewrite matrix + safety injection (§8)
-    ├── router.rs                    # model.json -> alias table, bypass- routing
+    ├── rewrite.rs                   # outbound request rewrite matrix + safety injection + googleSearch tool (§8)
+    ├── router.rs                    # model.json -> alias table, bypass- / -search routing
     └── channels/
         ├── mod.rs                   # upstream byte pumps + chat.completions -> events (§13)
         └── express.rs               # express channel: official Gemini endpoint (§5)

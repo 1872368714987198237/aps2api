@@ -54,6 +54,19 @@ jobs:
             android: true
     steps:
       - uses: actions/checkout@v4
+      - name: Pick the mihomo asset for this target
+        shell: bash
+        run: |
+          case "${{ matrix.target }}" in
+            aarch64-linux-android)   echo "asset=mihomo-android-arm64-v8-v1.19.36.gz" >> "$GITHUB_ENV"; echo "unzip=false" >> "$GITHUB_ENV" ;;
+            x86_64-unknown-linux-gnu) echo "asset=mihomo-linux-amd64-compatible-v1.19.36.gz" >> "$GITHUB_ENV"; echo "unzip=false" >> "$GITHUB_ENV" ;;
+            x86_64-pc-windows-msvc)   echo "asset=mihomo-windows-amd64-compatible-v1.19.36.zip" >> "$GITHUB_ENV"; echo "unzip=true" >> "$GITHUB_ENV" ;;
+            *) echo "::error::no mihomo asset mapped for ${{ matrix.target }}"; exit 1 ;;
+          esac
+      - uses: ./.github/actions/fetch-mihomo
+        with:
+          asset: ${{ env.asset }}
+          unzip: ${{ env.unzip }}
 
       - name: Install native build dependencies (linux)
         if: ${{ runner.os == 'Linux' && !matrix.android }}

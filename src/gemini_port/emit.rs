@@ -30,6 +30,8 @@ pub struct GeminiEmitter {
     /// promptFeedback.blockReason when the prompt itself was refused.
     blocked: Option<String>,
     usage: Option<Value>,
+    /// groundingMetadata of the `-search` variants (aggregated mode).
+    grounding: Option<Value>,
     // Non-streaming aggregation.
     parts: Vec<Value>,
 }
@@ -44,6 +46,7 @@ impl GeminiEmitter {
             finish_reason: None,
             blocked: None,
             usage: None,
+            grounding: None,
             parts: Vec::new(),
         }
     }
@@ -110,6 +113,13 @@ impl GeminiEmitter {
                 self.usage = Some(u.clone());
                 out.push(Self::with_model(json!({
                     "usageMetadata": u,
+                    "modelVersion": self.model_version,
+                })));
+            }
+            // Google Search grounding: forwarded in Gemini's own shape.
+            Ev::Grounding(g) => {
+                out.push(Self::with_model(json!({
+                    "candidates": [{ "groundingMetadata": g, "index": 0 }],
                     "modelVersion": self.model_version,
                 })));
             }
@@ -193,6 +203,7 @@ impl GeminiEmitter {
             Ev::Finish(f) => self.finish_reason = Some(f.clone()),
             Ev::Blocked(b) => self.blocked = Some(b.clone()),
             Ev::Usage(u) => self.usage = Some(u.clone()),
+            Ev::Grounding(g) => self.grounding = Some(g.clone()),
             Ev::ToolCallDelta { .. } | Ev::ToolCallPiece { .. } => {}
             Ev::Error(_) => {}
         }
@@ -211,6 +222,9 @@ impl GeminiEmitter {
         candidate.insert("index".into(), json!(0));
         if let Some(f) = &self.finish_reason {
             candidate.insert("finishReason".into(), json!(f));
+        }
+        if let Some(g) = &self.grounding {
+            candidate.insert("groundingMetadata".into(), g.clone());
         }
         let mut root = Map::new();
         root.insert("candidates".into(), json!([Value::Object(candidate)]));
@@ -258,6 +272,29 @@ mod tests {
         assert!(String::from_utf8_lossy(&o1[0]).contains(r#""finishReason":"STOP""#));
         let o2 = em.on_event(&Ev::Usage(json!({"totalTokenCount": 9})));
         assert!(String::from_utf8_lossy(&o2[0]).contains(r#""usageMetadata""#));
+    }
+
+    #[test]
+    fn grounding_metadata_is_forwarded_in_both_modes() {
+        let g = json!({
+            "webSearchQueries": ["q"],
+            "groundingChunks": [{ "web": { "uri": "https://a.example/x", "title": "A" } }],
+            "groundingSupports": [{ "segment": { "startIndex": 0, "endIndex": 3 }, "groundingChunkIndices": [0] }]
+        });
+        let mut em = GeminiEmitter::new("m", true);
+        let out = em.on_event(&Ev::Grounding(g.clone()));
+        let s = String::from_utf8_lossy(&out[0]).to_string();
+        assert!(s.contains(r#""groundingMetadata":{"webSearchQueries""#), "{s}");
+        assert!(s.contains("https://a.example/x"));
+        assert!(s.contains(r#""index":0"#));
+
+        let mut em = GeminiEmitter::new("m", false);
+        em.on_event(&Ev::Text("abc".into()));
+        em.on_event(&Ev::Grounding(g));
+        em.on_event(&Ev::Finish("STOP".into()));
+        let v = em.take_result();
+        assert_eq!(v["candidates"][0]["groundingMetadata"]["webSearchQueries"][0], "q");
+        assert_eq!(v["candidates"][0]["finishReason"], "STOP");
     }
 
     #[test]

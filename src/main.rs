@@ -1,8 +1,9 @@
 //! aps2api — Vertex Gemini (express mode) 2api proxy.
 //!
-//! Boot (spec §1.3/M0): load config.yaml + model.json from the binary's own
-//! directory (fallback: CWD for `cargo run` dev) → build outbound clients →
-//! axum serve. Any config problem prints a field-naming error and exits.
+//! Boot (spec §1.3/M0): load config.yaml + model.json (+ optional
+//! nodes.yaml) from the binary's own directory (fallback: CWD for `cargo
+//! run` dev) → build outbound clients → start the proxy pool → axum serve.
+//! Any config problem prints a field-naming error and exits.
 
 mod app;
 mod auth;
@@ -15,6 +16,7 @@ mod httpx;
 mod images;
 mod ir;
 mod modelcaps;
+mod nodes;
 mod oai;
 mod pipeline;
 mod retry;
@@ -35,6 +37,11 @@ async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
+/// GET /nodes — proxy pool state: node list with health, scores, benches.
+async fn nodes_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.ctx.pool.stats().await)
+}
+
 async fn log_request(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -48,6 +55,11 @@ async fn log_request(req: Request, next: Next) -> Response {
         "request"
     );
     resp
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutdown requested; draining in-flight requests");
 }
 
 #[tokio::main]
@@ -74,6 +86,11 @@ async fn main() {
         eprintln!("aps2api: {e}");
         std::process::exit(1);
     });
+    let pool = state.ctx.pool.clone();
+
+    // Proxy pool: loads the subscriptions, extracts/starts the embedded
+    // mihomo core in the background; requests go direct until it is up.
+    state.ctx.pool.start();
 
     let protected = Router::new()
         .route("/v1/models", get(oai::list_models))
@@ -81,6 +98,7 @@ async fn main() {
         // The model segment may carry a routing prefix and a ':operation'
         // suffix — dispatched manually inside (spec §10.1).
         .route("/v1beta/{*rest}", any(gemini_port::dispatch))
+        .route("/nodes", get(nodes_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_api_key,
@@ -101,6 +119,9 @@ async fn main() {
         .unwrap_or_else(|e| panic!("cannot bind {bind_addr}: {e}"));
     tracing::info!("listening on http://{bind_addr}");
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server terminated unexpectedly");
+    // Requests have drained; now the core may go.
+    nodes::shutdown(&pool).await;
 }

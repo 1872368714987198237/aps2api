@@ -42,6 +42,17 @@ impl ExpressClient {
         }
     }
 
+    /// Same credentials, different transport: the proxy pool hands the
+    /// pipeline a client bound to one node (or the direct one) per attempt.
+    pub fn with_http(&self, http: reqwest::Client) -> ExpressClient {
+        ExpressClient {
+            http,
+            project_id: self.project_id.clone(),
+            location: self.location.clone(),
+            api_key: self.api_key.clone(),
+        }
+    }
+
     /// Location-pinned model path on the global host (express-mode form,
     /// project-scoped path verified live by the reference gateways).
     fn url(&self, model: &str, stream: bool) -> String {
@@ -198,6 +209,14 @@ mod tests {
         assert_eq!(c.location, "global");
         assert_eq!(c.api_key, "key");
         assert_eq!(c.project_id, "proj");
+    }
+
+    #[test]
+    fn with_http_keeps_the_credentials() {
+        let c = client("global").with_http(reqwest::Client::new());
+        assert_eq!(c.api_key, "key");
+        assert_eq!(c.project_id, "proj");
+        assert_eq!(c.location, "global");
     }
 
     #[test]

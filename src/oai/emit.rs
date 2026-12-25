@@ -68,9 +68,67 @@ pub struct OaiEmitter {
     /// the empty-response diagnosis — `finish_reason` is already mapped.
     upstream_finish: Option<String>,
     usage: Option<Value>,
-    // Non-streaming aggregation.
+    /// groundingMetadata of the `-search` variants.
+    grounding: Option<Value>,
+    // Body text so far (both modes: citation offsets refer to it).
     content: String,
     reasoning: String,
+}
+
+/// groundingMetadata -> OpenAI `annotations` (`url_citation`). Vertex
+/// segments are BYTE offsets into the part text; OpenAI counts characters.
+fn map_annotations(grounding: &Value, text: &str) -> Vec<Value> {
+    let empty = Vec::new();
+    let chunks = grounding["groundingChunks"].as_array().unwrap_or(&empty);
+    let supports = grounding["groundingSupports"].as_array().unwrap_or(&empty);
+    let mut out = Vec::new();
+    let cite = |start_b: usize, end_b: usize, web: &Value| {
+        let uri = web["uri"].as_str().unwrap_or("");
+        if uri.is_empty() {
+            return None;
+        }
+        Some(json!({
+            "type": "url_citation",
+            "url_citation": {
+                "url": uri,
+                "title": web["title"].as_str().unwrap_or(""),
+                "start_index": char_count_until(text, start_b),
+                "end_index": char_count_until(text, end_b),
+            }
+        }))
+    };
+    for s in supports {
+        let start = s["segment"]["startIndex"].as_u64().unwrap_or(0) as usize;
+        let end = s["segment"]["endIndex"].as_u64().unwrap_or(0) as usize;
+        if let Some(indices) = s["groundingChunkIndices"].as_array() {
+            for i in indices.iter().filter_map(Value::as_u64) {
+                if let Some(web) = chunks.get(i as usize).map(|c| &c["web"]) {
+                    out.extend(cite(start, end, web));
+                }
+            }
+        }
+    }
+    if out.is_empty() && !chunks.is_empty() {
+        // Chunks without supports: cite them over the whole message.
+        let whole = text.chars().count();
+        for c in chunks {
+            out.extend(cite(0, whole, &c["web"]));
+        }
+    }
+    out
+}
+
+/// Number of chars before BYTE offset `byte_idx` (floored to a char
+/// boundary; past the end = the whole text).
+fn char_count_until(text: &str, byte_idx: usize) -> usize {
+    if byte_idx >= text.len() {
+        return text.chars().count();
+    }
+    let mut i = byte_idx;
+    while !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    text[..i].chars().count()
 }
 
 impl OaiEmitter {
@@ -91,6 +149,7 @@ impl OaiEmitter {
             upstream_finish: None,
             blocked: None,
             usage: None,
+            grounding: None,
             content: String::new(),
             reasoning: String::new(),
         }
@@ -137,11 +196,13 @@ impl OaiEmitter {
             Ev::Text(t) => {
                 self.ensure_role(&mut out);
                 self.saw_content = true;
+                self.content.push_str(t);
                 out.push(self.chunk_bytes(&json!({ "content": t }), None));
             }
             Ev::Thought(t) => {
                 self.ensure_role(&mut out);
                 self.saw_content = true;
+                self.reasoning.push_str(t);
                 out.push(self.chunk_bytes(&json!({ "reasoning_content": t }), None));
             }
             Ev::Finish(f) => {
@@ -156,11 +217,20 @@ impl OaiEmitter {
                 self.finish_reason = Some("content_filter");
             }
             Ev::Usage(u) => self.usage = Some(map_usage(u)),
+            Ev::Grounding(g) => self.grounding = Some(g.clone()),
             // Consumed by the pipeline's bypass extractor before they get here.
             Ev::ToolCallDelta { .. } | Ev::ToolCallPiece { .. } => {}
             Ev::Error(_) => unreachable!("errors routed through on_error"),
         }
         out
+    }
+
+    /// Citations for the `-search` variants, in OAI annotation shape.
+    fn annotations(&self) -> Vec<Value> {
+        match &self.grounding {
+            Some(g) => map_annotations(g, &self.content),
+            None => Vec::new(),
+        }
     }
 
     /// Stream mode: emit the finish chunk (+ usage tail) and [DONE]. Also
@@ -175,6 +245,13 @@ impl OaiEmitter {
             let note = self.empty_diagnosis();
             self.ensure_role(&mut out);
             out.push(self.chunk_bytes(&json!({ "content": note }), None));
+        }
+        let annotations = self.annotations();
+        if !annotations.is_empty() {
+            // OpenAI streams web-search citations as a delta carrying
+            // `annotations`, before the finish chunk.
+            self.ensure_role(&mut out);
+            out.push(self.chunk_bytes(&json!({ "annotations": annotations }), None));
         }
         out.push(self.chunk_bytes(&json!({}), Some(self.finish_reason.unwrap_or("stop"))));
         if self.include_usage {
@@ -224,6 +301,7 @@ impl OaiEmitter {
                 self.finish_reason = Some("content_filter");
             }
             Ev::Usage(u) => self.usage = Some(map_usage(u)),
+            Ev::Grounding(g) => self.grounding = Some(g.clone()),
             Ev::ToolCallDelta { .. } | Ev::ToolCallPiece { .. } => {}
             Ev::Error(_) => {}
         }
@@ -246,6 +324,9 @@ impl OaiEmitter {
     /// Non-streaming: final chat.completion JSON (spec §9.4) with a §13.4
     /// diagnostic when empty.
     pub fn take_result(&mut self) -> Value {
+        // Citations first: their offsets refer to the body text still held in
+        // `self.content`.
+        let annotations = self.annotations();
         let mut content = std::mem::take(&mut self.content);
         if content.is_empty() && self.reasoning.is_empty() {
             content = self.empty_diagnosis();
@@ -254,6 +335,9 @@ impl OaiEmitter {
         let mut message = json!({ "role": "assistant", "content": content });
         if !self.reasoning.is_empty() {
             message["reasoning_content"] = json!(self.reasoning);
+        }
+        if !annotations.is_empty() {
+            message["annotations"] = Value::Array(annotations);
         }
         let finish = self.finish_reason.unwrap_or("stop");
         let usage = self.usage.clone().unwrap_or_else(
@@ -432,5 +516,88 @@ mod tests {
         assert!(joined.contains(r#""error""#));
         assert!(joined.contains("429"));
         assert!(joined.ends_with("data: [DONE]\n\n"));
+    }
+
+    fn grounding() -> Value {
+        json!({
+            "webSearchQueries": ["capital of france"],
+            "groundingChunks": [
+                { "web": { "uri": "https://a.example/x", "title": "A" } },
+                { "web": { "uri": "https://b.example/y", "title": "B" } }
+            ],
+            "groundingSupports": [
+                { "segment": { "startIndex": 0, "endIndex": 5 }, "groundingChunkIndices": [0] },
+                { "segment": { "startIndex": 10, "endIndex": 20 }, "groundingChunkIndices": [0, 1] }
+            ]
+        })
+    }
+
+    #[test]
+    fn grounding_becomes_url_citation_annotations_nonstream() {
+        let mut em = OaiEmitter::new("gemini-4-argon-search", false, false);
+        em.on_event(&Ev::Text("Paris is the capital of France.".into()));
+        em.on_event(&Ev::Grounding(grounding()));
+        em.on_event(&Ev::Finish("STOP".into()));
+        let v = em.take_result();
+        let ann = v["choices"][0]["message"]["annotations"].as_array().unwrap();
+        assert_eq!(ann.len(), 3);
+        assert_eq!(ann[0]["type"], "url_citation");
+        assert_eq!(ann[0]["url_citation"]["url"], "https://a.example/x");
+        assert_eq!(ann[0]["url_citation"]["title"], "A");
+        assert_eq!(ann[0]["url_citation"]["start_index"], 0);
+        assert_eq!(ann[0]["url_citation"]["end_index"], 5);
+        assert_eq!(ann[1]["url_citation"]["start_index"], 10);
+        assert_eq!(ann[1]["url_citation"]["end_index"], 20);
+        assert_eq!(ann[2]["url_citation"]["url"], "https://b.example/y");
+        // Without grounding there is no annotations key at all.
+        let mut plain = OaiEmitter::new("m", false, false);
+        plain.on_event(&Ev::Text("hi".into()));
+        assert!(plain.take_result()["choices"][0]["message"]
+            .get("annotations")
+            .is_none());
+    }
+
+    #[test]
+    fn grounding_annotations_stream_before_the_finish_chunk() {
+        let mut em = OaiEmitter::new("m", false, true);
+        em.on_event(&Ev::Text("Paris is the capital of France.".into()));
+        em.on_event(&Ev::Grounding(grounding()));
+        em.on_event(&Ev::Finish("STOP".into()));
+        let end = em.on_stream_end();
+        let joined = end
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .collect::<String>();
+        let ann_at = joined.find("\"annotations\"").expect("annotations chunk");
+        let finish_at = joined.find("\"finish_reason\":\"stop\"").expect("finish chunk");
+        assert!(ann_at < finish_at, "{joined}");
+        assert!(joined.contains("https://a.example/x"));
+        assert!(joined.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn byte_offsets_are_floored_to_character_indices() {
+        // "é" is two bytes: byte 2 = char 1; byte 1 (mid-char) floors to 0.
+        assert_eq!(char_count_until("éa", 2), 1);
+        assert_eq!(char_count_until("éa", 1), 0);
+        assert_eq!(char_count_until("éa", 99), 2);
+        // 中文: 3 bytes each.
+        let g = json!({
+            "groundingChunks": [{ "web": { "uri": "https://x", "title": "T" } }],
+            "groundingSupports": [{ "segment": { "startIndex": 3, "endIndex": 6 }, "groundingChunkIndices": [0] }]
+        });
+        let a = map_annotations(&g, "中文abc");
+        assert_eq!(a[0]["url_citation"]["start_index"], 1);
+        assert_eq!(a[0]["url_citation"]["end_index"], 2);
+    }
+
+    #[test]
+    fn chunks_without_supports_cite_the_whole_message() {
+        let g = json!({ "groundingChunks": [{ "web": { "uri": "https://x", "title": "T" } }, { "maps": {} }] });
+        let a = map_annotations(&g, "hello");
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0]["url_citation"]["start_index"], 0);
+        assert_eq!(a[0]["url_citation"]["end_index"], 5);
+        assert!(map_annotations(&json!({}), "hello").is_empty());
     }
 }

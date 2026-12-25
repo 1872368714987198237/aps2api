@@ -1,0 +1,39 @@
+name: Fetch mihomo core
+description: >-
+  Downloads the pinned mihomo release for this job's platform into
+  third_party/mihomo.bin.gz, where build.rs picks it up for embedding.
+  Never committed: each job fetches its own.
+
+inputs:
+  asset:
+    description: Release asset name, e.g. mihomo-android-arm64-v8-v1.19.36.gz
+    required: true
+  unzip:
+    description: '"true" when the asset is a zip (Windows builds); its executable is re-gzipped.'
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Download and stage
+      shell: bash
+      run: |
+        set -euo pipefail
+        ver="v1.19.36"
+        mkdir -p third_party
+        url="https://github.com/MetaCubeX/mihomo/releases/download/${ver}/${{ inputs.asset }}"
+        echo "::group::download $url"
+        curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 -o third_party/asset.bin "$url"
+        echo "::endgroup::"
+        if [ "${{ inputs.unzip }}" = "true" ]; then
+          rm -rf third_party/unzipped
+          unzip -o -q third_party/asset.bin -d third_party/unzipped
+          bin="$(find third_party/unzipped -type f \( -name '*.exe' -o -name 'mihomo*' \) | head -n 1)"
+          test -n "$bin" || { echo "::error::no executable inside ${{ inputs.asset }}"; exit 1; }
+          gzip -9 -c "$bin" > third_party/mihomo.bin.gz
+          rm -rf third_party/unzipped
+        else
+          mv third_party/asset.bin third_party/mihomo.bin.gz
+        fi
+        ls -la third_party
+        echo "core bytes: $(wc -c < third_party/mihomo.bin.gz)"

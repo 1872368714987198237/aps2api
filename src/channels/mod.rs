@@ -371,6 +371,15 @@ pub fn extract_gemini(chunk: &mut Value, out: &mut Vec<Ev>) {
                     out.push(Ev::Finish(finish));
                 }
             }
+            // Google Search grounding (`<model>-search`): the citations
+            // object, passed on whole for the emitters.
+            if let Some(Value::Object(grounding)) =
+                cand.get_mut("groundingMetadata").map(Value::take)
+            {
+                if !grounding.is_empty() {
+                    out.push(Ev::Grounding(Value::Object(grounding)));
+                }
+            }
         }
     }
 
@@ -656,6 +665,33 @@ mod tests {
         );
         assert!(matches!(&out[6], Ev::Finish(f) if f == "STOP"));
         assert!(matches!(&out[7], Ev::Usage(u) if u["thoughtsTokenCount"] == 2));
+    }
+
+    #[test]
+    fn grounding_metadata_becomes_one_event() {
+        let mut frame = json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "Paris is the capital." }] },
+                "groundingMetadata": {
+                    "webSearchQueries": ["capital of france"],
+                    "groundingChunks": [{ "web": { "uri": "https://example.com/a", "title": "A" } }],
+                    "groundingSupports": [{ "segment": { "startIndex": 0, "endIndex": 25 }, "groundingChunkIndices": [0] }]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        let mut out = Vec::new();
+        extract_gemini(&mut frame, &mut out);
+        assert_eq!(out.len(), 3);
+        assert!(matches!(&out[0], Ev::Text(t) if t == "Paris is the capital."));
+        assert!(matches!(&out[1], Ev::Finish(f) if f == "STOP"));
+        assert!(
+            matches!(&out[2], Ev::Grounding(g) if g["groundingChunks"][0]["web"]["uri"] == "https://example.com/a")
+        );
+        // Consumed: a second pass over the same frame yields nothing.
+        let mut again = Vec::new();
+        extract_gemini(&mut frame, &mut again);
+        assert!(again.is_empty());
     }
 
     #[test]

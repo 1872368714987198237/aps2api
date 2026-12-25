@@ -15,6 +15,11 @@ pub struct Ir {
     /// (`bypass-<model>`): the pipeline injects the transport tool and turns
     /// its `content` argument back into text (bypass.rs).
     pub bypass: bool,
+    /// True when the request was routed to the Google Search variant
+    /// (`<model>-search`): the rewrite layer adds the `googleSearch` tool
+    /// and the emitters surface `groundingMetadata` (mutually exclusive
+    /// with `bypass`).
+    pub search: bool,
     pub stream: bool,
     /// Gemini content objects: {"role": "user"|"model", "parts": [...]}.
     pub contents: Vec<Value>,
@@ -33,6 +38,7 @@ impl Ir {
         Ir {
             model,
             bypass: false,
+            search: false,
             stream,
             contents: Vec::new(),
             system: None,
@@ -123,6 +129,11 @@ pub enum Ev {
     /// promptFeedback.blockReason: the prompt itself was refused; no text
     /// follows.
     Blocked(String),
+    /// `groundingMetadata` of a candidate (Google Search grounding):
+    /// `groundingChunks[].web{uri,title}`, `groundingSupports[]` with
+    /// `segment{startIndex,endIndex}` (byte offsets into the text),
+    /// `webSearchQueries`, `searchEntryPoint`. Arrives once, near the end.
+    Grounding(Value),
     /// usageMetadata in the Gemini shape (promptTokenCount / candidatesTokenCount
     /// / thoughtsTokenCount / totalTokenCount); may be absent.
     Usage(Value),
@@ -171,6 +182,7 @@ mod tests {
             "routing is resolved by the handler, not at parse"
         );
         assert!(ir.model.contains("bypass-"));
+        assert!(!ir.search);
         assert!(ir.contents.is_empty());
     }
 }

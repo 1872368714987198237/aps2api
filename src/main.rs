@@ -78,7 +78,12 @@ fn another_instance_running() -> bool {
             };
             let argv0 = cmd.split(|b| *b == 0).next().unwrap_or_default();
             if std::str::from_utf8(argv0)
-                .map(|s| s.rsplit('/').next().unwrap_or(s).eq_ignore_ascii_case("aps2api"))
+                .map(|s| {
+                    s.rsplit('/')
+                        .next()
+                        .unwrap_or(s)
+                        .eq_ignore_ascii_case("aps2api")
+                })
                 .unwrap_or(false)
             {
                 return true;

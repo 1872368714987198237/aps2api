@@ -96,16 +96,19 @@ pub fn build_config(nodes: &[NodeSpec], core: &CoreConfig, secret: Option<&str>)
         .unwrap_or_else(|e| format!("# config serialization failed: {e}\n"))
 }
 
-/// A mihomo started by aps2api: its command line carries our work dir
-/// (`-d <dir>/.aps2api-mihomo`) whatever binary was used — the embedded
-/// one, an external `mihomo`, or a `core.binary` override.
+/// A mihomo started by aps2api, recognized by argv[0] — never by the rest
+/// of the command line, so a shell or editor that merely mentions the work
+/// dir is never mistaken for a core. The embedded binary is unambiguous; an
+/// external `mihomo` counts only when it was given our work dir.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn is_our_core(cmdline: &str) -> bool {
-    cmdline.contains(WORK_DIR)
-        || cmdline
-            .split(' ')
-            .next()
-            .is_some_and(|a0| a0.rsplit('/').next().unwrap_or(a0) == BIN_NAME)
+    let argv0 = cmdline.split(' ').next().unwrap_or("");
+    let base = argv0.rsplit('/').next().unwrap_or(argv0);
+    match base {
+        b if b == BIN_NAME => true,
+        "mihomo" | "mihomo.exe" | "clash-meta" | "clash-meta.exe" => cmdline.contains(WORK_DIR),
+        _ => false,
+    }
 }
 
 /// SIGKILL every aps2api-started mihomo except `keep` (and never ourselves).
@@ -468,6 +471,11 @@ mod tests {
         assert!(!is_our_core("./aps2api"));
         assert!(!is_our_core("/usr/bin/mihomo -d /home/u/.config/clash"));
         assert!(!is_our_core("sh -c grep mihomo"));
+        // A shell that merely mentions the work dir is not a core.
+        assert!(!is_our_core(
+            "/bin/sh -c tail -f /x/express2api/.aps2api-mihomo/config.yaml"
+        ));
+        assert!(!is_our_core("tail -f /x/express2api/.aps2api-mihomo/config.yaml"));
     }
 
     #[test]

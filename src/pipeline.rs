@@ -119,7 +119,6 @@ fn attempt_delay(cfg: &Config, attempt: u32, e: Option<&UpstreamError>, via_node
     }
 }
 
-
 async fn backoff_sleep_secs(secs: u64) {
     tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
 }
@@ -443,20 +442,8 @@ pub async fn run_stream(
                     if !emitted && e.retryable() && attempt < cfg.retry.max {
                         attempt += 1;
                         let delay = attempt_delay(&cfg, attempt, Some(&e), via_node);
-                        log_retry(
-                            &model,
-                            attempt,
-                            cfg.retry.max,
-                            delay,
-                            &e.message,
-                        );
-                        if !retry::wait_with_heartbeat(
-                            delay,
-                            true,
-                            &tx,
-                        )
-                        .await
-                        {
+                        log_retry(&model, attempt, cfg.retry.max, delay, &e.message);
+                        if !retry::wait_with_heartbeat(delay, true, &tx).await {
                             log_disconnect(&model);
                             return; // client gone
                         }
@@ -600,20 +587,8 @@ pub async fn run_stream(
                     if !emitted && e.retryable() && attempt < cfg.retry.max {
                         attempt += 1;
                         let delay = attempt_delay(&cfg, attempt, Some(&e), via_node);
-                        log_retry(
-                            &model,
-                            attempt,
-                            cfg.retry.max,
-                            delay,
-                            &e.message,
-                        );
-                        if !retry::wait_with_heartbeat(
-                            delay,
-                            true,
-                            &tx,
-                        )
-                        .await
-                        {
+                        log_retry(&model, attempt, cfg.retry.max, delay, &e.message);
+                        if !retry::wait_with_heartbeat(delay, true, &tx).await {
                             log_disconnect(&model);
                             return;
                         }
@@ -722,13 +697,7 @@ pub async fn run_nonstream(
                 if !emitted && e.retryable() && attempt < cfg.retry.max {
                     attempt += 1;
                     let delay = attempt_delay(&cfg, attempt, Some(&e), via_node);
-                    log_retry(
-                        &model,
-                        attempt,
-                        cfg.retry.max,
-                        delay,
-                        &e.message,
-                    );
+                    log_retry(&model, attempt, cfg.retry.max, delay, &e.message);
                     backoff_sleep_secs(delay).await;
                     continue 'outer;
                 }
@@ -800,13 +769,7 @@ pub async fn run_nonstream(
                 if !emitted && e.retryable() && attempt < cfg.retry.max {
                     attempt += 1;
                     let delay = attempt_delay(&cfg, attempt, Some(&e), via_node);
-                    log_retry(
-                        &model,
-                        attempt,
-                        cfg.retry.max,
-                        delay,
-                        &e.message,
-                    );
+                    log_retry(&model, attempt, cfg.retry.max, delay, &e.message);
                     backoff_sleep_secs(delay).await;
                     continue 'outer;
                 }

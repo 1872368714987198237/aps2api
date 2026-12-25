@@ -53,6 +53,24 @@ impl ExpressClient {
         }
     }
 
+    /// Strip the credentials from a message that is about to be logged or
+    /// returned: reqwest quotes the full request URL (it contains the
+    /// project id) and Google's error bodies may name the project too.
+    fn redact(&self, message: String) -> String {
+        let mut m = message;
+        if !self.project_id.is_empty() {
+            m = m.replace(&self.project_id, "<project>");
+        }
+        if !self.api_key.is_empty() {
+            m = m.replace(&self.api_key, "<key>");
+        }
+        m
+    }
+
+    fn map_send_err(&self, e: reqwest::Error) -> UpstreamError {
+        map_send_err(e, &self.project_id, &self.api_key)
+    }
+
     /// Location-pinned model path on the global host (express-mode form,
     /// project-scoped path verified live by the reference gateways).
     fn url(&self, model: &str, stream: bool) -> String {
@@ -91,13 +109,13 @@ impl ExpressClient {
                 .header("X-Vertex-AI-LLM-Request-Type", "shared")
                 .header("X-Vertex-AI-LLM-Shared-Request-Type", "priority");
         }
-        let resp = req.send().await.map_err(map_send_err)?;
+        let resp = req.send().await.map_err(|e| self.map_send_err(e))?;
         let status = resp.status();
         if !status.is_success() {
             // Capped read (§13.2): a runaway error body must not be buffered
             // whole; 64KB is far beyond any real error message.
             let body = crate::channels::read_error_body(resp.bytes_stream()).await;
-            let msg = error_message(&body);
+            let msg = self.redact(error_message(&body));
             return Err(errs::classify_error(Some(status.as_u16()), msg));
         }
         let (tx, rx) = mpsc::channel::<Ev>(64);
@@ -144,8 +162,14 @@ fn log_outbound(body: &Value) {
 /// error whose message mentions neither. `is_request()` covers the whole
 /// request-execution phase; builder errors (our own bad URL/JSON) are a
 /// different kind and stay deterministic.
-fn map_send_err(e: reqwest::Error) -> UpstreamError {
-    let message = e.to_string();
+fn map_send_err(e: reqwest::Error, project_id: &str, api_key: &str) -> UpstreamError {
+    let mut message = e.to_string();
+    if !project_id.is_empty() {
+        message = message.replace(project_id, "<project>");
+    }
+    if !api_key.is_empty() {
+        message = message.replace(api_key, "<key>");
+    }
     if e.is_connect()
         || e.is_timeout()
         || e.is_request()
@@ -217,6 +241,19 @@ mod tests {
         assert_eq!(c.api_key, "key");
         assert_eq!(c.project_id, "proj");
         assert_eq!(c.location, "global");
+    }
+
+    #[test]
+    fn redact_hides_project_and_key_in_messages() {
+        let c = client("global");
+        let m = c.redact(
+            "error sending request for url (https://aiplatform.googleapis.com/v1/projects/proj/locations/global/publishers/google/models/m:generateContent) key key"
+                .into(),
+        );
+        assert!(!m.contains("/projects/proj/"), "{m}");
+        assert!(m.contains("/projects/<project>/"));
+        assert!(!m.contains("key key"));
+        assert!(m.contains("<key>"));
     }
 
     #[test]

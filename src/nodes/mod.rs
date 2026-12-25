@@ -405,7 +405,12 @@ impl NodePool {
     async fn probe_loop(self: Arc<Self>) {
         let interval = Duration::from_secs(self.cfg.health.interval);
         let refresh = Duration::from_secs(self.cfg.refresh);
-        let mut last_round: Option<(u32, Instant)> = None;
+        // Two quick rounds right after a (re)start so dead nodes — DNS
+        // failures, decommissioned lines — are benched within a minute
+        // instead of after `interval` (bench needs `probe_failures` misses).
+        let quick = Duration::from_secs(30);
+        let mut next_due: Option<(u32, Instant)> = None;
+        let mut rounds = 0u32;
         let mut last_refresh = Instant::now();
         loop {
             if self.cfg.refresh > 0 && last_refresh.elapsed() >= refresh {
@@ -413,12 +418,13 @@ impl NodePool {
                 self.refresh_pending.store(true, Ordering::SeqCst);
             }
             let gen = self.generation();
-            let due = match last_round {
+            let due = match next_due {
                 None => true,
-                Some((g, at)) => g != gen || at.elapsed() >= interval,
+                Some((g, at)) => g != gen || Instant::now() >= at,
             };
             if !self.ready() {
-                last_round = None;
+                next_due = None;
+                rounds = 0;
             } else if due && !self.reg.is_empty() {
                 let (ok, failed, min_ms, p50_ms) = self.probe_round(gen).await;
                 let (usable, benched) = self.reg.counts();
@@ -432,7 +438,9 @@ impl NodePool {
                     benched,
                     "node health round"
                 );
-                last_round = Some((gen, Instant::now()));
+                rounds += 1;
+                let wait = if rounds < 2 { quick } else { interval };
+                next_due = Some((gen, Instant::now() + wait));
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }

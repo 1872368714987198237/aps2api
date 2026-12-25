@@ -157,7 +157,8 @@ CI 产物名：`aps2api-debug-aarch64-linux-android`（手机）、`aps2api-debu
 - 用户机场：两个订阅（一个 ss/vmess 为主，一个 vless 为主），第二个的证书**已过期**，`nodes.yaml` 里用 `skip_cert_verify: true`。两个订阅都带“剩余流量/套餐到期”伪节点，靠 `exclude_keywords` + 占位 server 过滤。
 - 实测（VPN 开着）：并行 3 个探测时 54/98 节点通；并行 10 个会掉到 48。所以 `health.concurrency` 默认 4。
 - **输出红线**：mihomo 日志、订阅 YAML、节点名一律**不得原样打印到会话里**（节点名含国家/地区，用户说过有审查）。只能输出计数/分类。sed 的 `[^[:print:]]` 在本机不屏蔽 CJK/emoji，别用它“打码”。
-- 杀 mihomo：`pkill -x mihomo` 在本机无效，`pkill -f 'mihomo -d'` 会把当前 shell 一起杀掉；正确做法是扫 `/proc/*/cmdline` 找 `^\./mihomo` 再 kill。
+- 杀 mihomo：`pkill -x mihomo` 在本机无效，`pkill -f 'mihomo -d'` 会把当前 shell 一起杀掉；正确做法是把扫描 `/proc/*/cmdline` 的循环写进**脚本文件**再执行（模式串出现在命令行里就会匹配到自己）。杀 aps2api 同理。
+- reqwest 的发送阶段错误会带上完整 URL（含 project id），已在 `ExpressClient::redact` 里把 project id / key 打码；任何新加的错误路径都要走它，不然就违反“不回显配置值”。
 
 ---
 

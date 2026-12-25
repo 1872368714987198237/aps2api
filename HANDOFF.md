@@ -2,7 +2,7 @@
 
 > 给下一次 compact 之后的自己：**先读完这份，再读 README.md，再动代码。**
 > 这份文档只记"不看代码就想不起来的事"：环境、红线、决定、协议细节、踩坑、流程。
-> 最后更新：2026-12-25（北京时间），版本 0.9.0（未打 tag）。
+> 最后更新：2026-12-25（北京时间），版本 0.9.0（未打 tag），main `5c6dcac`，CI 全绿，手机上跑的就是这一版。
 
 ---
 
@@ -140,8 +140,8 @@ CI 产物名：`aps2api-debug-aarch64-linux-android`（手机）、`aps2api-debu
 
 ## 8. 当前状态与待办
 
-- 0.9.0 新增两件事：**代理池**（`nodes.yaml` + 内嵌 mihomo，见 §10）和 **`-search` 模型尾缀**（§11）。CI 状态与手机上部署的版本以实际为准。
-- 待用户验证：节点池在无 VPN、中国大陆网络下的真实表现（ Reality 节点在 VPN 开着时全部握手失败，需关掉 VPN 再看）；`-search` 在 4 个 Gemini 4 模型上是否都接受 `googleSearch`。
+- 0.9.0 新增两件事：**代理池**（`nodes.yaml` + 内嵌 mihomo，见 §10）和 **`-search` 模型尾缀**（§11）。CI 全绿，`~/express2api/aps2api` 已是 0.9.0（debug 构建，151MB，含内嵌核心），`~/express2api/nodes.yaml` 已写好（两个订阅，第二个 `skip_cert_verify`）。
+- 真机已验证（2026-12-25）：三种形态（原名 / bypass 流式 / -search）都通过节点池走通；VPN 关闭时 56/94 节点通，开着时约 45/94；重试换节点、429 1s 换节点、冷宫、pdeathsig 都在日志里看到了。用户平时应在**关 VPN** 状态下跑。
 - 可选：删 `~/express2api/aps2api.v0.7.0.bak`；用户要求时再打 `v0.9.0`。
 - 已知未验证项：`xhigh` 在 neon/hydrogen 上的真实表现、`bypass-` 在长文（>65536 token）下的表现——都只能用户实测。
 

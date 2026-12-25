@@ -155,7 +155,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
         &self,
         _message: &[u8],
         _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::pki_types::DigitallySignedStruct,
+        _dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
@@ -164,7 +164,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
         &self,
         _message: &[u8],
         _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::pki_types::DigitallySignedStruct,
+        _dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }

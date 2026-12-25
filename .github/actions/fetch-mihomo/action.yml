@@ -27,7 +27,11 @@ runs:
         echo "::endgroup::"
         if [ "${{ inputs.unzip }}" = "true" ]; then
           rm -rf third_party/unzipped
-          unzip -o -q third_party/asset.bin -d third_party/unzipped
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -o -q third_party/asset.bin -d third_party/unzipped
+          else
+            7z x -y -othird_party/unzipped third_party/asset.bin >/dev/null
+          fi
           bin="$(find third_party/unzipped -type f \( -name '*.exe' -o -name 'mihomo*' \) | head -n 1)"
           test -n "$bin" || { echo "::error::no executable inside ${{ inputs.asset }}"; exit 1; }
           gzip -9 -c "$bin" > third_party/mihomo.bin.gz

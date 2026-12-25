@@ -241,7 +241,20 @@ fn is_placeholder_server(server: &str, exclude: &[String]) -> bool {
         return true;
     }
     if let Ok(ip) = s.parse::<std::net::IpAddr>() {
-        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+        let dead = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_link_local()
+                    || v4.is_private()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unspecified() || v6.is_unicast_link_local()
+            }
+        };
+        if dead {
             return true;
         }
     }

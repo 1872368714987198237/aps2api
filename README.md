@@ -134,7 +134,8 @@ both endpoints then leaves through those nodes. No file (or an empty
   and current load; the pick rotates over the best tier (at least
   `min_healthy` nodes), so proven-clean nodes stay at the top while noisy ones
   sink. Retries never reuse a node this request already tried. A 429 through
-  a node is retried on the next node after 1s instead of the configured
+  a node, or a transport failure through one, is retried on the next node
+  after 1s instead of the configured
   interval (airport exit IPs are shared, so the rate limit usually belongs to
   the IP, not to the account).
 - **Health probes**: every `health.interval` seconds (default 600, plus right

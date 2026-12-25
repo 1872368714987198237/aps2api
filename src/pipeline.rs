@@ -109,12 +109,17 @@ fn outcome_of(e: &UpstreamError) -> crate::nodes::health::Outcome {
 }
 /// Seconds to wait before the next attempt. Through a pool node a 429 is
 /// almost always the exit IP's problem (airport IPs are shared by many
-/// users), and the next node is a different exit: retry at once instead of
+/// users) and a transport failure is that node's, and the next node is a
+/// different exit: retry at once instead of
 /// sitting out the configured interval. Everything else keeps the configured
 /// strategy.
 fn attempt_delay(cfg: &Config, attempt: u32, e: Option<&UpstreamError>, via_node: bool) -> u64 {
     match e {
-        Some(e) if via_node && e.kind == ErrorKind::RateLimit => 1,
+        Some(e)
+            if via_node && matches!(e.kind, ErrorKind::RateLimit | ErrorKind::Transport) =>
+        {
+            1
+        }
         _ => retry::retry_delay(&cfg.retry, attempt),
     }
 }
@@ -855,7 +860,8 @@ mod tests {
         };
         assert_eq!(attempt_delay(&cfg, 1, Some(&rl), true), 1);
         assert_eq!(attempt_delay(&cfg, 2, Some(&rl), false), 10);
-        assert_eq!(attempt_delay(&cfg, 1, Some(&tr), true), 10);
+        assert_eq!(attempt_delay(&cfg, 1, Some(&tr), true), 1);
+        assert_eq!(attempt_delay(&cfg, 1, Some(&tr), false), 10);
         assert_eq!(attempt_delay(&cfg, 1, None, true), 10);
     }
 

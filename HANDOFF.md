@@ -150,7 +150,7 @@ CI 产物名：`aps2api-debug-aarch64-linux-android`（手机）、`aps2api-debu
 ## 10. 代理池（0.9.0）
 
 - 入口 `src/nodes/`：`cfg.rs`（nodes.yaml）→ `subs.rs`（拉订阅、只取 `proxies:`、过滤/去重/身份哈希）→ `core.rs`（生成 mihomo 配置、解压内嵌核心、拉子进程、就绪探测）→ `health.rs`（统计/打分/轮换/冷宫）→ `mod.rs`（`NodePool`：`route(exclude)`、supervisor、probe loop、`/nodes`）。
-- 请求路径：`pipeline.rs` 每次尝试 `ctx.route(&tried)` 拿一个 `Route`（节点或 direct），`client.with_http(route.client())` 换传输层，结束时 `route.report(outcome, ttfb_ms)`；重试把试过的节点传进去，绝不重复。走节点遇到 429 时 1s 后就换节点重试（不走配置里的间隔），因为机场出口 IP 是共享的，429 多半是 IP 的问题。
+- 请求路径：`pipeline.rs` 每次尝试 `ctx.route(&tried)` 拿一个 `Route`（节点或 direct），`client.with_http(route.client())` 换传输层，结束时 `route.report(outcome, ttfb_ms)`；重试把试过的节点传进去，绝不重复。走节点遇到 429 或传输错误时 1s 后就换节点重试（不走配置里的间隔），因为机场出口 IP 是共享的，429 多半是 IP 的问题。
 - 真机观察（2026-12-25）：刚启动的第一轮测活偏少（冷启动 DNS + 握手），30s 后的第二轮会多出约一倍；两轮都挂的才进冷宫。实测出现过连续 4 个节点 429 然后第 5 个成功的情况。
 - 节点 i 监听 `127.0.0.1:(base_port+i)`，mihomo `listeners[].proxy` 直指该节点（已在真机验证可用）。
 - 二进制内嵌：`build.rs` 把 `third_party/mihomo.bin.gz` 塞进 `OUT_DIR`，CI 各平台 job 用 `.github/actions/fetch-mihomo` 下载（mihomo **v1.19.36**：android-arm64-v8 / linux-amd64-compatible / windows-amd64-compatible）。没这个文件也能编译，运行时找 `mihomo` 同目录文件或 `core.binary`。

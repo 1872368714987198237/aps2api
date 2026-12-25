@@ -107,12 +107,21 @@ fn outcome_of(e: &UpstreamError) -> crate::nodes::health::Outcome {
         }
     }
 }
+/// Seconds to wait before the next attempt. Through a pool node a 429 is
+/// almost always the exit IP's problem (airport IPs are shared by many
+/// users), and the next node is a different exit: retry at once instead of
+/// sitting out the configured interval. Everything else keeps the configured
+/// strategy.
+fn attempt_delay(cfg: &Config, attempt: u32, e: Option<&UpstreamError>, via_node: bool) -> u64 {
+    match e {
+        Some(e) if via_node && e.kind == ErrorKind::RateLimit => 1,
+        _ => retry::retry_delay(&cfg.retry, attempt),
+    }
+}
 
-async fn backoff_sleep(cfg: &Config, attempt: u32) {
-    tokio::time::sleep(std::time::Duration::from_secs(retry::retry_delay(
-        &cfg.retry, attempt,
-    )))
-    .await;
+
+async fn backoff_sleep_secs(secs: u64) {
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
 }
 
 /// Retry visibility (owner request 2026-08-30): every retry decision must be
@@ -429,18 +438,20 @@ pub async fn run_stream(
             let mut stream = match started_stream {
                 Ok(s) => s,
                 Err(e) => {
+                    let via_node = route.node().is_some();
                     route.report(outcome_of(&e), None);
                     if !emitted && e.retryable() && attempt < cfg.retry.max {
                         attempt += 1;
+                        let delay = attempt_delay(&cfg, attempt, Some(&e), via_node);
                         log_retry(
                             &model,
                             attempt,
                             cfg.retry.max,
-                            retry::retry_delay(&cfg.retry, attempt),
+                            delay,
                             &e.message,
                         );
                         if !retry::wait_with_heartbeat(
-                            retry::retry_delay(&cfg.retry, attempt),
+                            delay,
                             true,
                             &tx,
                         )
@@ -584,18 +595,20 @@ pub async fn run_stream(
                     return;
                 };
                 if let Ev::Error(e) = ev {
+                    let via_node = route.node().is_some();
                     route.report(outcome_of(&e), ttfb_ms);
                     if !emitted && e.retryable() && attempt < cfg.retry.max {
                         attempt += 1;
+                        let delay = attempt_delay(&cfg, attempt, Some(&e), via_node);
                         log_retry(
                             &model,
                             attempt,
                             cfg.retry.max,
-                            retry::retry_delay(&cfg.retry, attempt),
+                            delay,
                             &e.message,
                         );
                         if !retry::wait_with_heartbeat(
-                            retry::retry_delay(&cfg.retry, attempt),
+                            delay,
                             true,
                             &tx,
                         )
@@ -704,17 +717,19 @@ pub async fn run_nonstream(
         let mut stream = match client.start(body.clone(), &model, false).await {
             Ok(s) => s,
             Err(e) => {
+                let via_node = route.node().is_some();
                 route.report(outcome_of(&e), None);
                 if !emitted && e.retryable() && attempt < cfg.retry.max {
                     attempt += 1;
+                    let delay = attempt_delay(&cfg, attempt, Some(&e), via_node);
                     log_retry(
                         &model,
                         attempt,
                         cfg.retry.max,
-                        retry::retry_delay(&cfg.retry, attempt),
+                        delay,
                         &e.message,
                     );
-                    backoff_sleep(&cfg, attempt).await;
+                    backoff_sleep_secs(delay).await;
                     continue 'outer;
                 }
                 log_give_up(&model, attempt, cfg.retry.max, emitted, &e);
@@ -736,7 +751,7 @@ pub async fn run_nonstream(
                         retry::retry_delay(&cfg.retry, attempt),
                         "no response within the first-response budget",
                     );
-                    backoff_sleep(&cfg, attempt).await;
+                    backoff_sleep_secs(retry::retry_delay(&cfg.retry, attempt)).await;
                     continue 'outer;
                 }
                 let e = UpstreamError {
@@ -780,17 +795,19 @@ pub async fn run_nonstream(
                 return Ok(em.take_result());
             };
             if let Ev::Error(e) = ev {
+                let via_node = route.node().is_some();
                 route.report(outcome_of(&e), ttfb_ms);
                 if !emitted && e.retryable() && attempt < cfg.retry.max {
                     attempt += 1;
+                    let delay = attempt_delay(&cfg, attempt, Some(&e), via_node);
                     log_retry(
                         &model,
                         attempt,
                         cfg.retry.max,
-                        retry::retry_delay(&cfg.retry, attempt),
+                        delay,
                         &e.message,
                     );
-                    backoff_sleep(&cfg, attempt).await;
+                    backoff_sleep_secs(delay).await;
                     continue 'outer;
                 }
                 log_give_up(&model, attempt, cfg.retry.max, emitted, &e);
@@ -847,6 +864,36 @@ mod tests {
         assert_eq!(secs_f64(Duration::from_millis(13_612)), 13.61);
         assert_eq!(secs_f64(Duration::from_millis(13_600)), 13.6);
         assert_eq!(secs_f64(Duration::ZERO), 0.0);
+    }
+
+    #[test]
+    fn rate_limit_through_a_node_retries_at_once() {
+        let cfg = Config {
+            api_key: "k".into(),
+            port: 8080,
+            socks5: None,
+            express: crate::config::ExpressConfig::default(),
+            thinking_level: String::new(),
+            retry: crate::config::RetryConfig {
+                max: 3,
+                strategy: "fixed".into(),
+                interval: 10,
+            },
+        };
+        let rl = UpstreamError {
+            kind: ErrorKind::RateLimit,
+            status: Some(429),
+            message: String::new(),
+        };
+        let tr = UpstreamError {
+            kind: ErrorKind::Transport,
+            status: None,
+            message: String::new(),
+        };
+        assert_eq!(attempt_delay(&cfg, 1, Some(&rl), true), 1);
+        assert_eq!(attempt_delay(&cfg, 2, Some(&rl), false), 10);
+        assert_eq!(attempt_delay(&cfg, 1, Some(&tr), true), 10);
+        assert_eq!(attempt_delay(&cfg, 1, None, true), 10);
     }
 
     #[tokio::test]

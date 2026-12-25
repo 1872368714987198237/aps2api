@@ -167,10 +167,7 @@ fn owned_by_another_aps2api(proc_dir: &Path) -> bool {
     let Ok(cmd) = std::fs::read(format!("/proc/{ppid}/cmdline")) else {
         return false; // parent gone: an orphan
     };
-    let argv0 = cmd
-        .split(|b| *b == 0)
-        .next()
-        .unwrap_or_default();
+    let argv0 = cmd.split(|b| *b == 0).next().unwrap_or_default();
     std::str::from_utf8(argv0)
         .map(|s| {
             s.rsplit('/')

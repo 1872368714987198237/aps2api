@@ -41,7 +41,7 @@ impl Default for NodesConfig {
 }
 
 /// One subscription source.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Source {
     pub url: String,
     /// Accept the server certificate even when it does not verify (expired
@@ -50,16 +50,6 @@ pub struct Source {
     /// Override the `User-Agent` of the fetch (default: a Clash-family UA so
     /// panels answer with Clash YAML).
     pub user_agent: Option<String>,
-}
-
-impl Default for Source {
-    fn default() -> Self {
-        Source {
-            url: String::new(),
-            skip_cert_verify: false,
-            user_agent: None,
-        }
-    }
 }
 
 impl<'de> Deserialize<'de> for Source {

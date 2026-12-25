@@ -208,10 +208,6 @@ impl Registry {
         self.lock().nodes.get(index).map(|n| n.port)
     }
 
-    pub fn identity_at(&self, index: usize) -> Option<u64> {
-        self.lock().nodes.get(index).map(|n| n.identity)
-    }
-
     /// Choose the node for the next attempt, never one of `exclude` unless
     /// nothing else is available. `None` when no node can serve at all.
     pub fn pick(&self, exclude: &[usize]) -> Option<usize> {
@@ -554,7 +550,6 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(r.len(), 1);
         assert_eq!(r.port_of(0), Some(32100));
-        assert_eq!(r.identity_at(0), Some(1));
     }
 
     #[test]

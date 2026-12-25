@@ -44,7 +44,6 @@ pub struct NodeSpec {
     /// Hash of the mapping without `name`: survives renames, changes when
     /// server/port/credentials change.
     pub identity: u64,
-    pub source: usize,
 }
 
 /// Result of one full load over all sources.
@@ -71,13 +70,12 @@ pub async fn load_all(cfg: &NodesConfig) -> Loaded {
     let mut loaded = Loaded::default();
     let mut names = HashSet::new();
     let mut ids = HashSet::new();
-    for (i, src) in cfg.subscriptions.iter().enumerate() {
+    for src in &cfg.subscriptions {
         match fetch(src).await {
             Ok(text) => {
                 let (kept, dropped) = parse_proxies(
                     &text,
                     &cfg.filter,
-                    i,
                     &mut names,
                     &mut ids,
                     &mut loaded.nodes,
@@ -158,7 +156,6 @@ async fn fetch(src: &Source) -> Result<String, String> {
 pub fn parse_proxies(
     text: &str,
     filter: &FilterConfig,
-    source: usize,
     names: &mut HashSet<String>,
     ids: &mut HashSet<u64>,
     out: &mut Vec<NodeSpec>,
@@ -226,7 +223,6 @@ pub fn parse_proxies(
             name: final_name,
             mapping,
             identity,
-            source,
         });
         kept += 1;
     }
@@ -323,7 +319,7 @@ mod tests {
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
         let mut out = Vec::new();
-        let (kept, dropped) = parse_proxies(doc, f, 0, &mut names, &mut ids, &mut out);
+        let (kept, dropped) = parse_proxies(doc, f, &mut names, &mut ids, &mut out);
         (out, kept, dropped)
     }
 

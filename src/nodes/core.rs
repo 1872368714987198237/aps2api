@@ -61,26 +61,39 @@ pub fn build_config(nodes: &[NodeSpec], core: &CoreConfig, secret: Option<&str>)
     profile.insert(s("store-fake-ip"), serde_yaml::Value::Bool(false));
     root.insert(s("profile"), serde_yaml::Value::Mapping(profile));
 
-    let mut proxies = serde_yaml::Sequence::new();
-    let mut listeners = serde_yaml::Sequence::new();
-    for (i, node) in nodes.iter().enumerate() {
-        if let Ok(v) = serde_yaml::to_value(serde_json::Value::Object(node.mapping.clone())) {
-            proxies.push(v);
-        }
-        let mut l = serde_yaml::Mapping::new();
-        l.insert(s("name"), s(&format!("aps-in-{i}")));
-        l.insert(s("type"), s("mixed"));
-        l.insert(s("listen"), s("127.0.0.1"));
-        l.insert(s("port"), n(listener_port(core.base_port, i) as u64));
-        l.insert(s("udp"), serde_yaml::Value::Bool(false));
-        l.insert(s("proxy"), s(&node.name));
-        listeners.push(serde_yaml::Value::Mapping(l));
-    }
+    // The proxy mappings, verbatim except for the (unique) name.
+    let proxies: serde_yaml::Sequence = nodes
+        .iter()
+        .filter_map(|node| {
+            serde_yaml::to_value(serde_json::Value::Object(node.mapping.clone())).ok()
+        })
+        .collect();
+    // One mixed inbound per node, pinned to it (mihomo's `proxy` field).
+    let listeners: serde_yaml::Sequence = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let mut l = serde_yaml::Mapping::new();
+            l.insert(s("name"), s(&format!("aps-in-{i}")));
+            l.insert(s("type"), s("mixed"));
+            l.insert(s("listen"), s("127.0.0.1"));
+            l.insert(s("port"), n(listener_port(core.base_port, i) as u64));
+            l.insert(s("udp"), serde_yaml::Value::Bool(false));
+            l.insert(s("proxy"), s(&node.name));
+            serde_yaml::Value::Mapping(l)
+        })
+        .collect();
     root.insert(s("proxies"), serde_yaml::Value::Sequence(proxies));
-    root.insert(s("listeners"), serde_yaml::Value::Sequence(listeners));
-    let mut rules = serde_yaml::Sequence::new();
-    rules.push(s("MATCH,REJECT"));
-    root.insert(s("rules"), serde_yaml::Value::Sequence(rules));
+    root.insert(
+        s("listeners"),
+        serde_yaml::Value::Sequence(listeners),
+    );
+    // No GeoIP/GeoSite rule: nothing is downloaded at startup; stray
+    // connections (none exist — every listener bypasses rules) fail loudly.
+    root.insert(
+        s("rules"),
+        serde_yaml::Value::Sequence(vec![s("MATCH,REJECT")]),
+    );
 
     serde_yaml::to_string(&serde_yaml::Value::Mapping(root))
         .unwrap_or_else(|e| format!("# config serialization failed: {e}\n"))
@@ -308,7 +321,6 @@ mod tests {
                 }))
                 .unwrap(),
                 identity: 1,
-                source: 0,
             },
             NodeSpec {
                 name: "B: \"quoted\"".into(),
@@ -318,7 +330,6 @@ mod tests {
                 }))
                 .unwrap(),
                 identity: 2,
-                source: 1,
             },
         ]
     }

@@ -180,16 +180,18 @@ impl Registry {
         let old = std::mem::take(&mut g.nodes);
         g.nodes = nodes
             .into_iter()
-            .map(|(name, port, identity)| match old.iter().find(|n| n.identity == identity) {
-                Some(prev) => {
-                    let mut n = prev.clone();
-                    n.name = name;
-                    n.port = port;
-                    n.in_flight = 0;
-                    n
-                }
-                None => NodeState::new(name, port, identity),
-            })
+            .map(
+                |(name, port, identity)| match old.iter().find(|n| n.identity == identity) {
+                    Some(prev) => {
+                        let mut n = prev.clone();
+                        n.name = name;
+                        n.port = port;
+                        n.in_flight = 0;
+                        n
+                    }
+                    None => NodeState::new(name, port, identity),
+                },
+            )
             .collect();
         g.ticks = 0;
     }
@@ -377,7 +379,8 @@ impl Registry {
                 success: (n.ok * 1000.0).round() / 1000.0,
                 latency_ms: n.lat_ms.round() as u64,
                 consecutive_failures: n.fails,
-                benched_for_secs: n.bench_until
+                benched_for_secs: n
+                    .bench_until
                     .filter(|t| now < *t)
                     .map(|t| (t - now).as_secs()),
                 bench_count: n.bench_count,
@@ -563,10 +566,7 @@ mod tests {
         }
         // New set: node 1 (identity 2) moved to index 0, identity 3 dropped,
         // identity 9 is new.
-        r.replace(vec![
-            ("moved".into(), 32100, 2),
-            ("fresh".into(), 32101, 9),
-        ]);
+        r.replace(vec![("moved".into(), 32100, 2), ("fresh".into(), 32101, 9)]);
         let s = r.snapshot();
         assert_eq!(s[0].name, "moved");
         assert_eq!(s[0].clean, 3);

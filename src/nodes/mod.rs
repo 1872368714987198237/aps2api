@@ -178,10 +178,7 @@ impl NodePool {
         match self.reg.pick(exclude) {
             Some(index) => {
                 let gen = self.generation();
-                let port = self
-                    .reg
-                    .port_of(index)
-                    .unwrap_or(self.cfg.core.base_port);
+                let port = self.reg.port_of(index).unwrap_or(self.cfg.core.base_port);
                 match self.node_client(gen, index, port) {
                     Ok(http) => {
                         self.reg.begin(index);
@@ -218,7 +215,12 @@ impl NodePool {
         self.route(&[]).client()
     }
 
-    fn node_client(&self, gen: u32, index: usize, port: u16) -> Result<Arc<reqwest::Client>, String> {
+    fn node_client(
+        &self,
+        gen: u32,
+        index: usize,
+        port: u16,
+    ) -> Result<Arc<reqwest::Client>, String> {
         let key = (gen, index);
         if let Some(c) = self
             .clients
@@ -350,7 +352,10 @@ impl NodePool {
                             restart = true;
                         }
                         (true, false) => {
-                            tracing::info!(nodes = fresh.nodes.len(), "subscriptions refreshed: node set unchanged");
+                            tracing::info!(
+                                nodes = fresh.nodes.len(),
+                                "subscriptions refreshed: node set unchanged"
+                            );
                         }
                         (false, _) => {
                             tracing::warn!("subscriptions refreshed but yielded no nodes; keeping the current set");
@@ -359,7 +364,8 @@ impl NodePool {
                 }
                 if restart {
                     let since = *quiet_since.get_or_insert_with(Instant::now);
-                    let busy = self.active.load(Ordering::SeqCst) > 0 && since.elapsed() < RESTART_QUIET_WAIT;
+                    let busy = self.active.load(Ordering::SeqCst) > 0
+                        && since.elapsed() < RESTART_QUIET_WAIT;
                     if !busy {
                         if let Some(run) = guard.take() {
                             run.stop().await;
@@ -375,7 +381,9 @@ impl NodePool {
                 }
             }
             if start_now {
-                let loaded = current.clone().expect("a node set is loaded before starting");
+                let loaded = current
+                    .clone()
+                    .expect("a node set is loaded before starting");
                 match self.start_core(&loaded).await {
                     Ok(()) => backoff = MIN_BACKOFF,
                     Err(e) => {
@@ -433,7 +441,9 @@ impl NodePool {
     /// Probe every node with bounded concurrency; `(ok, failed, min_ms, p50_ms)`.
     async fn probe_round(self: &Arc<Self>, gen: u32) -> (usize, usize, u64, u64) {
         let n = self.reg.len();
-        let sem = Arc::new(tokio::sync::Semaphore::new(self.cfg.health.concurrency.max(1)));
+        let sem = Arc::new(tokio::sync::Semaphore::new(
+            self.cfg.health.concurrency.max(1),
+        ));
         let mut handles = Vec::with_capacity(n);
         for index in 0..n {
             let permit = sem.clone().acquire_owned().await;
@@ -475,7 +485,12 @@ impl NodePool {
             .collect();
         lat.sort_unstable();
         let ok = lat.len();
-        (ok, n - ok, lat.first().copied().unwrap_or(0), lat.get(lat.len() / 2).copied().unwrap_or(0))
+        (
+            ok,
+            n - ok,
+            lat.first().copied().unwrap_or(0),
+            lat.get(lat.len() / 2).copied().unwrap_or(0),
+        )
     }
 
     /// JSON view for `GET /nodes`.
@@ -551,7 +566,9 @@ pub fn redact_urls(msg: &str) -> String {
         out.push_str("<url>");
         let tail = &rest[pos + if https { 8 } else { 7 }..];
         let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | '}' | ']' | ','))
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | '}' | ']' | ',')
+            })
             .unwrap_or(tail.len());
         rest = &tail[end..];
     }

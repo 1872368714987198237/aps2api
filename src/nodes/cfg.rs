@@ -8,8 +8,8 @@
 use std::fmt;
 use std::path::Path;
 
-use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NodesConfig {
@@ -233,9 +233,30 @@ fn default_controller() -> String {
 
 fn default_exclude_keywords() -> Vec<String> {
     [
-        "流量", "重置", "到期", "过期", "官网", "网址", "防失联", "订阅", "剩余", "距离",
-        "邮箱", "客服", "电报", "频道", "公告", "通知", "建议", "维护", "故障", "发布",
-        "体验", "更新", "请联系", "请访问",
+        "流量",
+        "重置",
+        "到期",
+        "过期",
+        "官网",
+        "网址",
+        "防失联",
+        "订阅",
+        "剩余",
+        "距离",
+        "邮箱",
+        "客服",
+        "电报",
+        "频道",
+        "公告",
+        "通知",
+        "建议",
+        "维护",
+        "故障",
+        "发布",
+        "体验",
+        "更新",
+        "请联系",
+        "请访问",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -310,10 +331,7 @@ impl NodesConfig {
 
 /// Host of a URL for log lines — never the full URL (it carries tokens).
 pub fn host_of(url: &str) -> String {
-    let rest = url
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(url);
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
     // Drop userinfo (user:pass@) as well: only the host:port survives.
@@ -387,9 +405,11 @@ mod tests {
         assert!(NodesConfig::parse("subscriptions:\n  - ftp://x\n")
             .unwrap_err()
             .contains("http"));
-        assert!(NodesConfig::parse("subscriptions:\n  - https://x\nhealth:\n  url: nope\n")
-            .unwrap_err()
-            .contains("health.url"));
+        assert!(
+            NodesConfig::parse("subscriptions:\n  - https://x\nhealth:\n  url: nope\n")
+                .unwrap_err()
+                .contains("health.url")
+        );
         assert!(NodesConfig::parse("subscriptions: [").is_err());
     }
 

@@ -59,10 +59,7 @@ pub fn build_config(nodes: &[NodeSpec], core: &CoreConfig, secret: Option<&str>)
     let mut profile = serde_yaml::Mapping::new();
     profile.insert(s("store-selected"), serde_yaml::Value::Bool(false));
     profile.insert(s("store-fake-ip"), serde_yaml::Value::Bool(false));
-    root.insert(
-        s("profile"),
-        serde_yaml::Value::Mapping(profile),
-    );
+    root.insert(s("profile"), serde_yaml::Value::Mapping(profile));
 
     let mut proxies = serde_yaml::Sequence::new();
     let mut listeners = serde_yaml::Sequence::new();
@@ -80,10 +77,7 @@ pub fn build_config(nodes: &[NodeSpec], core: &CoreConfig, secret: Option<&str>)
         listeners.push(serde_yaml::Value::Mapping(l));
     }
     root.insert(s("proxies"), serde_yaml::Value::Sequence(proxies));
-    root.insert(
-        s("listeners"),
-        serde_yaml::Value::Sequence(listeners),
-    );
+    root.insert(s("listeners"), serde_yaml::Value::Sequence(listeners));
     let mut rules = serde_yaml::Sequence::new();
     rules.push(s("MATCH,REJECT"));
     root.insert(s("rules"), serde_yaml::Value::Sequence(rules));
@@ -165,7 +159,8 @@ impl Running {
         first_port: u16,
     ) -> Result<Running, String> {
         let work = dir.join(WORK_DIR);
-        std::fs::create_dir_all(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
+        std::fs::create_dir_all(&work)
+            .map_err(|e| format!("cannot create {}: {e}", work.display()))?;
         let cfg_path = work.join("config.yaml");
         std::fs::write(&cfg_path, yaml)
             .map_err(|e| format!("cannot write {}: {e}", cfg_path.display()))?;
@@ -203,8 +198,11 @@ impl Running {
                     tail_join(&tail)
                 ));
             }
-            let attempt =
-                tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect(("127.0.0.1", first_port))).await;
+            let attempt = tokio::time::timeout(
+                Duration::from_millis(300),
+                tokio::net::TcpStream::connect(("127.0.0.1", first_port)),
+            )
+            .await;
             if matches!(attempt, Ok(Ok(_))) {
                 break;
             }
@@ -283,7 +281,13 @@ fn tail_join(tail: &Mutex<VecDeque<String>>) -> String {
         .collect();
     let picked: Vec<String> = lines.iter().rev().take(5).rev().cloned().collect();
     if picked.is_empty() {
-        t.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join(" | ")
+        t.iter()
+            .rev()
+            .take(3)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ")
     } else {
         picked.join(" | ")
     }

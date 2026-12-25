@@ -284,7 +284,10 @@ mod tests {
         let mut em = GeminiEmitter::new("m", true);
         let out = em.on_event(&Ev::Grounding(g.clone()));
         let s = String::from_utf8_lossy(&out[0]).to_string();
-        assert!(s.contains(r#""groundingMetadata":{"webSearchQueries""#), "{s}");
+        assert!(
+            s.contains(r#""groundingMetadata":{"webSearchQueries""#),
+            "{s}"
+        );
         assert!(s.contains("https://a.example/x"));
         assert!(s.contains(r#""index":0"#));
 
@@ -293,7 +296,10 @@ mod tests {
         em.on_event(&Ev::Grounding(g));
         em.on_event(&Ev::Finish("STOP".into()));
         let v = em.take_result();
-        assert_eq!(v["candidates"][0]["groundingMetadata"]["webSearchQueries"][0], "q");
+        assert_eq!(
+            v["candidates"][0]["groundingMetadata"]["webSearchQueries"][0],
+            "q"
+        );
         assert_eq!(v["candidates"][0]["finishReason"], "STOP");
     }
 

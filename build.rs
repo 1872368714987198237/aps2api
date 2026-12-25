@@ -25,7 +25,10 @@ fn main() {
         Some(p) => {
             let bytes = std::fs::copy(&p, &dst)
                 .unwrap_or_else(|e| panic!("copy {} into OUT_DIR: {e}", p.display()));
-            println!("cargo:warning=embedded mihomo core: {} ({bytes} bytes gz)", p.display());
+            println!(
+                "cargo:warning=embedded mihomo core: {} ({bytes} bytes gz)",
+                p.display()
+            );
         }
         None => {
             std::fs::write(&dst, []).expect("write the empty core placeholder");

@@ -187,10 +187,7 @@ pub fn build_request(ir: &mut Ir, port: PortKind, forced_level: &str, profile: &
     // against the discovery document and the reference gateways). Exclusive
     // with bypass, which installs its own `tools` later in the pipeline.
     if ir.search {
-        payload.insert(
-            "tools".into(),
-            json!([{ "googleSearch": {} }]),
-        );
+        payload.insert("tools".into(), json!([{ "googleSearch": {} }]));
     }
     Value::Object(payload)
 }
@@ -223,7 +220,12 @@ mod tests {
     fn search_variant_adds_the_google_search_tool_only_when_asked() {
         let gc = json!({"temperature": 0.5});
         let profile = modelcaps::profile("gemini-4-argon");
-        let plain = build_request(&mut ir_for("gemini-4-argon", gc.clone()), PortKind::Oai, "", &profile);
+        let plain = build_request(
+            &mut ir_for("gemini-4-argon", gc.clone()),
+            PortKind::Oai,
+            "",
+            &profile,
+        );
         assert!(plain.get("tools").is_none());
         let mut ir = ir_for("gemini-4-argon", gc);
         ir.search = true;

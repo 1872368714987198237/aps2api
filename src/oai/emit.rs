@@ -539,7 +539,9 @@ mod tests {
         em.on_event(&Ev::Grounding(grounding()));
         em.on_event(&Ev::Finish("STOP".into()));
         let v = em.take_result();
-        let ann = v["choices"][0]["message"]["annotations"].as_array().unwrap();
+        let ann = v["choices"][0]["message"]["annotations"]
+            .as_array()
+            .unwrap();
         assert_eq!(ann.len(), 3);
         assert_eq!(ann[0]["type"], "url_citation");
         assert_eq!(ann[0]["url_citation"]["url"], "https://a.example/x");
@@ -569,7 +571,9 @@ mod tests {
             .map(|b| String::from_utf8_lossy(b).to_string())
             .collect::<String>();
         let ann_at = joined.find("\"annotations\"").expect("annotations chunk");
-        let finish_at = joined.find("\"finish_reason\":\"stop\"").expect("finish chunk");
+        let finish_at = joined
+            .find("\"finish_reason\":\"stop\"")
+            .expect("finish chunk");
         assert!(ann_at < finish_at, "{joined}");
         assert!(joined.contains("https://a.example/x"));
         assert!(joined.ends_with("data: [DONE]\n\n"));

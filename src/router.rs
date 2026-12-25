@@ -107,12 +107,7 @@ pub fn listed_models(models: &ModelFile) -> Vec<String> {
             .iter()
             .map(|m| format!("{BYPASS_LIST_PREFIX}{m}")),
     );
-    out.extend(
-        models
-            .models
-            .iter()
-            .map(|m| format!("{m}{SEARCH_SUFFIX}")),
-    );
+    out.extend(models.models.iter().map(|m| format!("{m}{SEARCH_SUFFIX}")));
     out
 }
 
@@ -148,7 +143,10 @@ mod tests {
         let s = split_model_name("bypass-gemini-4-argon");
         assert!(s.bypass && !s.search);
         assert_eq!(s.name, "gemini-4-argon");
-        assert_eq!(split_model_name("bypass/gemini-4-argon").name, "gemini-4-argon");
+        assert_eq!(
+            split_model_name("bypass/gemini-4-argon").name,
+            "gemini-4-argon"
+        );
         assert!(split_model_name("bypass/gemini-4-argon").bypass);
         // A prefix alone is not an alias.
         assert_eq!(split_model_name("bypass-").name, "bypass-");

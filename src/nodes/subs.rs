@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use super::cfg::{FilterConfig, NodesConfig, Source, host_of};
+use super::cfg::{host_of, FilterConfig, NodesConfig, Source};
 
 /// Clash-family UA: panels that pick the format by User-Agent answer with
 /// Clash YAML (v2board & friends), which is what mihomo consumes directly.

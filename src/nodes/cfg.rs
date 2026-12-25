@@ -191,7 +191,7 @@ fn default_interval() -> u64 {
     600
 }
 fn default_timeout() -> u64 {
-    8
+    12
 }
 fn default_probe_url() -> String {
     "https://www.gstatic.com/generate_204".to_string()
@@ -368,7 +368,7 @@ mod tests {
         let cfg = NodesConfig::parse("subscriptions: []\n").unwrap();
         assert!(!cfg.enabled());
         let h = cfg.health;
-        assert_eq!((h.interval, h.timeout, h.concurrency), (600, 8, 4));
+        assert_eq!((h.interval, h.timeout, h.concurrency), (600, 12, 4));
         assert_eq!((h.cold_secs, h.cold_max_secs), (300, 7200));
         assert_eq!((h.failures, h.probe_failures, h.min_healthy), (3, 2, 3));
         assert_eq!(cfg.core.base_port, 32100);

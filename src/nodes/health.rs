@@ -270,7 +270,9 @@ impl Registry {
 
     /// Record how one attempt went.
     pub fn report(&self, index: usize, outcome: Outcome, ttfb_ms: Option<u64>) {
-        let (name, benched_secs) = {
+        // Node names stay out of the log (they carry region words): the
+        // index is what GET /nodes maps to a name.
+        let benched_secs = {
             let mut g = self.lock();
             let now = Instant::now();
             let cfg = &self.cfg;
@@ -311,11 +313,11 @@ impl Registry {
             if n.fails >= cfg.failures && n.bench_until.is_none() {
                 benched = Some(bench(n, now, cfg));
             }
-            (n.name.clone(), benched)
+            benched
         };
         if let Some(secs) = benched_secs {
             tracing::warn!(
-                node = %name,
+                index,
                 secs,
                 "node benched (cold palace): consecutive failures"
             );
@@ -324,7 +326,7 @@ impl Registry {
 
     /// Record a probe result.
     pub fn probe(&self, index: usize, ok: bool, ms: u64) {
-        let (name, event) = {
+        let event = {
             let mut g = self.lock();
             let now = Instant::now();
             let cfg = &self.cfg;
@@ -352,10 +354,10 @@ impl Registry {
                     event = Some(("benched: failed probes", secs));
                 }
             }
-            (n.name.clone(), event)
+            event
         };
         if let Some((what, secs)) = event {
-            tracing::info!(node = %name, secs, "node {what}");
+            tracing::info!(index, secs, "node {what}");
         }
     }
 

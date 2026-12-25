@@ -20,7 +20,7 @@ refresh: 3600
 
 health:
   interval: 600            # probe every node every N seconds
-  timeout: 8               # per-probe timeout
+  timeout: 12              # per-probe timeout (first round after a start is cold: DNS + handshakes)
   url: "https://www.gstatic.com/generate_204"
   concurrency: 4           # probes in parallel (nodes flap under bursts; keep low)
   cold_secs: 300           # first bench duration; doubles on each re-entry

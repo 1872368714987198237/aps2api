@@ -132,7 +132,7 @@ pub fn kill_other_cores(keep: Option<u32>) -> usize {
             continue;
         };
         let text = String::from_utf8_lossy(&cmd).replace('\0', " ");
-        if is_our_core(&text) {
+        if is_our_core(&text) && !owned_by_another_aps2api(entry.path()) {
             // The pid was read from /proc a moment ago and matched by name.
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
@@ -141,6 +141,44 @@ pub fn kill_other_cores(keep: Option<u32>) -> usize {
         }
     }
     killed
+}
+
+/// A core whose parent is a LIVE aps2api process (not us) belongs to
+/// another instance — e.g. a second aps2api on another port. It is that
+/// instance's business (and dies with it through pdeathsig); killing it
+/// would only make two instances fight.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn owned_by_another_aps2api(proc_dir: &Path) -> bool {
+    let Ok(status) = std::fs::read_to_string(proc_dir.join("status")) else {
+        return false;
+    };
+    let Some(ppid) = status
+        .lines()
+        .find_map(|l| l.strip_prefix("PPid:").map(|v| v.trim().to_string()))
+    else {
+        return false;
+    };
+    let Ok(ppid) = ppid.parse::<u32>() else {
+        return false;
+    };
+    if ppid == 0 || ppid == std::process::id() {
+        return false;
+    }
+    let Ok(cmd) = std::fs::read(format!("/proc/{ppid}/cmdline")) else {
+        return false; // parent gone: an orphan
+    };
+    let argv0 = cmd
+        .split(|b| *b == 0)
+        .next()
+        .unwrap_or_default();
+    std::str::from_utf8(argv0)
+        .map(|s| {
+            s.rsplit('/')
+                .next()
+                .unwrap_or(s)
+                .eq_ignore_ascii_case("aps2api")
+        })
+        .unwrap_or(false)
 }
 
 /// Cores left behind by an earlier aps2api that could not run its shutdown

@@ -47,6 +47,9 @@ pub struct NodePool {
     ready: AtomicBool,
     /// Set by the refresher; the supervisor reloads and compares.
     refresh_pending: AtomicBool,
+    /// Set by the probe loop when two whole rounds passed without a single
+    /// node answering: the core is alive but deaf, the supervisor restarts it.
+    hung: AtomicBool,
     core: AsyncMutex<Option<core::Running>>,
     /// `(generation, index)` → client bound to that node's listener.
     clients: Mutex<HashMap<(u32, usize), Arc<reqwest::Client>>>,
@@ -128,6 +131,7 @@ impl NodePool {
             active: AtomicUsize::new(0),
             ready: AtomicBool::new(false),
             refresh_pending: AtomicBool::new(false),
+            hung: AtomicBool::new(false),
             core: AsyncMutex::new(None),
             clients: Mutex::new(HashMap::new()),
             load_info: AsyncMutex::new(Value::Null),
@@ -375,6 +379,15 @@ impl NodePool {
                     self.ready.store(false, Ordering::SeqCst);
                     quiet_since = None;
                 }
+                // Alive but deaf: every node failed two rounds in a row.
+                if guard.is_some() && self.hung.swap(false, Ordering::SeqCst) {
+                    tracing::error!("mihomo core answers no probe at all; restarting it");
+                    if let Some(run) = guard.take() {
+                        run.stop().await;
+                    }
+                    self.ready.store(false, Ordering::SeqCst);
+                    quiet_since = None;
+                }
                 if guard.is_some() && self.refresh_pending.swap(false, Ordering::SeqCst) {
                     let fresh = subs::load_all(&self.cfg).await;
                     self.record_load(&fresh).await;
@@ -448,6 +461,7 @@ impl NodePool {
         let quick = Duration::from_secs(30);
         let mut next_due: Option<(u32, Instant)> = None;
         let mut rounds = 0u32;
+        let mut zero_rounds: u32 = 0;
         let mut last_refresh = Instant::now();
         loop {
             if self.cfg.refresh > 0 && last_refresh.elapsed() >= refresh {
@@ -461,6 +475,7 @@ impl NodePool {
             };
             if !self.ready() {
                 next_due = None;
+                zero_rounds = 0;
                 rounds = 0;
             } else if due && !self.reg.is_empty() {
                 let (ok, failed, min_ms, p50_ms) = self.probe_round(gen).await;
@@ -476,6 +491,18 @@ impl NodePool {
                     "node health round"
                 );
                 rounds += 1;
+                // Two rounds with zero passes while the core runs = the core
+                // itself is stuck (a dead node set fails with a few passes at
+                // least through direct-ish nodes; a hung core fails all).
+                if ok == 0 {
+                    zero_rounds += 1;
+                    if zero_rounds >= 2 {
+                        self.hung.store(true, Ordering::SeqCst);
+                        zero_rounds = 0;
+                    }
+                } else {
+                    zero_rounds = 0;
+                }
                 let wait = if rounds < 2 { quick } else { interval };
                 next_due = Some((gen, Instant::now() + wait));
             }

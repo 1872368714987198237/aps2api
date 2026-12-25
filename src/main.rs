@@ -88,7 +88,6 @@ async fn main() {
     });
     let pool = state.ctx.pool.clone();
 
-
     let protected = Router::new()
         .route("/v1/models", get(oai::list_models))
         .route("/v1/chat/completions", post(oai::chat_completions))

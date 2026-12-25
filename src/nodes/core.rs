@@ -309,7 +309,11 @@ impl Running {
     /// the core that answered readiness may have been the duplicate.)
     pub async fn listener_alive(&self, port: u16) -> bool {
         matches!(
-            tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(("127.0.0.1", port))).await,
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::net::TcpStream::connect(("127.0.0.1", port))
+            )
+            .await,
             Ok(Ok(_))
         )
     }
@@ -458,7 +462,9 @@ mod tests {
         assert!(is_our_core(
             "/x/express2api/aps2api-mihomo -d /x/express2api/.aps2api-mihomo -f /x/express2api/.aps2api-mihomo/config.yaml"
         ));
-        assert!(is_our_core("/usr/bin/mihomo -d /x/express2api/.aps2api-mihomo -f cfg"));
+        assert!(is_our_core(
+            "/usr/bin/mihomo -d /x/express2api/.aps2api-mihomo -f cfg"
+        ));
         assert!(!is_our_core("./aps2api"));
         assert!(!is_our_core("/usr/bin/mihomo -d /home/u/.config/clash"));
         assert!(!is_our_core("sh -c grep mihomo"));

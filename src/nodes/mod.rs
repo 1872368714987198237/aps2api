@@ -330,12 +330,7 @@ impl NodePool {
             if ticks % 15 == 0 {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
-                    let keep = self
-                        .core
-                        .lock()
-                        .await
-                        .as_ref()
-                        .and_then(core::Running::pid);
+                    let keep = self.core.lock().await.as_ref().and_then(core::Running::pid);
                     let extra = core::kill_other_cores(keep);
                     if extra > 0 {
                         tracing::warn!(extra, "killed a duplicate mihomo core");

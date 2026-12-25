@@ -57,6 +57,37 @@ async fn log_request(req: Request, next: Next) -> Response {
     resp
 }
 
+/// Is another aps2api process alive? (Linux/Android: /proc scan by
+/// argv[0]; elsewhere unknown.)
+fn another_instance_running() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let me = std::process::id();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == me {
+                continue;
+            }
+            let Ok(cmd) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let argv0 = cmd.split(|b| *b == 0).next().unwrap_or_default();
+            if std::str::from_utf8(argv0)
+                .map(|s| s.rsplit('/').next().unwrap_or(s).eq_ignore_ascii_case("aps2api"))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutdown requested; draining in-flight requests");
@@ -81,6 +112,7 @@ async fn main() {
         "config loaded"
     );
 
+    let port = cfg.port;
     let bind_addr = format!("0.0.0.0:{}", cfg.port);
     let state = AppState::build(cfg, models).unwrap_or_else(|e| {
         eprintln!("aps2api: {e}");
@@ -110,9 +142,23 @@ async fn main() {
         .layer(middleware::from_fn(log_request))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(&bind_addr)
-        .await
-        .unwrap_or_else(|e| panic!("cannot bind {bind_addr}: {e}"));
+    let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            // Not a panic: a clear line and a non-zero exit. The usual cause
+            // is a second aps2api started while the first one still runs.
+            tracing::error!(
+                port,
+                error = %e,
+                other_instance = another_instance_running(),
+                "cannot bind the port: another aps2api instance (or another app) is listening on it; stop it first"
+            );
+            eprintln!(
+                "aps2api: cannot bind {bind_addr}: {e} — the port is taken (another aps2api instance still running?)"
+            );
+            std::process::exit(1);
+        }
+    };
     tracing::info!("listening on http://{bind_addr}");
 
     // Proxy pool: loads the subscriptions, extracts/starts the embedded

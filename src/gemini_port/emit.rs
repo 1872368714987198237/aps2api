@@ -285,9 +285,10 @@ mod tests {
         let out = em.on_event(&Ev::Grounding(g.clone()));
         let s = String::from_utf8_lossy(&out[0]).to_string();
         assert!(
-            s.contains(r#""groundingMetadata":{"webSearchQueries""#),
+            s.contains(r#""groundingMetadata":{"groundingChunks""#),
             "{s}"
         );
+        assert!(s.contains(r#""webSearchQueries":["q"]"#));
         assert!(s.contains("https://a.example/x"));
         assert!(s.contains(r#""index":0"#));
 

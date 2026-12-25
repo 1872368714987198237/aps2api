@@ -371,7 +371,8 @@ proxy-groups:
         assert!(is_placeholder_server("::1", &[]));
         assert!(is_placeholder_server("localhost", &[]));
         assert!(!is_placeholder_server("node1.example.com", &[]));
-        assert!(!is_placeholder_server("10.0.0.1", &[]));
+        assert!(is_placeholder_server("10.0.0.1", &[]));
+        assert!(!is_placeholder_server("1.2.4.8", &[]));
     }
 
     #[test]

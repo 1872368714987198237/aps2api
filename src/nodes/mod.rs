@@ -155,6 +155,15 @@ impl NodePool {
             );
             return;
         }
+        // Cores orphaned by an earlier run (kill -9, pre-pdeathsig builds)
+        // still hold the listener ports; clear them before starting ours.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let stale = core::kill_stale_cores();
+            if stale > 0 {
+                tracing::warn!(stale, "killed mihomo cores left behind by an earlier run");
+            }
+        }
         tracing::info!(
             sources = self.cfg.subscriptions.len(),
             base_port = self.cfg.core.base_port,

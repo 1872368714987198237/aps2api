@@ -96,6 +96,42 @@ pub fn build_config(nodes: &[NodeSpec], core: &CoreConfig, secret: Option<&str>)
         .unwrap_or_else(|e| format!("# config serialization failed: {e}\n"))
 }
 
+/// Kill cores left behind by an earlier aps2api that could not run its
+/// shutdown (pre-pdeathsig builds, or a `kill -9`): they still hold the
+/// listener ports and would make every restart fail. Only processes whose
+/// argv[0] is our extracted binary name are touched. Returns how many.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn kill_stale_cores() -> usize {
+    let me = std::process::id();
+    let mut killed = 0usize;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let Ok(cmd) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let argv0: Vec<u8> = cmd.iter().copied().take_while(|b| *b != 0).collect();
+        let is_ours = std::str::from_utf8(&argv0)
+            .map(|s| s.rsplit('/').next().unwrap_or(s) == BIN_NAME)
+            .unwrap_or(false);
+        if is_ours {
+            // The pid was read from /proc a moment ago and matched by name.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            killed += 1;
+        }
+    }
+    killed
+}
+
 /// Where the core executable comes from, in order: `core.binary`, a
 /// `mihomo` next to the aps2api binary (user-supplied override / update),
 /// the embedded one (extracted once next to the binary).
@@ -186,6 +222,17 @@ impl Running {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Linux/Android: if aps2api dies without running its destructors
+        // (SIGKILL, Android's activity manager), the core must not be left
+        // behind holding the listener ports — it follows the parent.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            let _ = cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot start mihomo ({}): {e}", bin.display()))?;

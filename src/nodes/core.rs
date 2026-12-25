@@ -475,7 +475,9 @@ mod tests {
         assert!(!is_our_core(
             "/bin/sh -c tail -f /x/express2api/.aps2api-mihomo/config.yaml"
         ));
-        assert!(!is_our_core("tail -f /x/express2api/.aps2api-mihomo/config.yaml"));
+        assert!(!is_our_core(
+            "tail -f /x/express2api/.aps2api-mihomo/config.yaml"
+        ));
     }
 
     #[test]

@@ -57,14 +57,7 @@ impl ExpressClient {
     /// returned: reqwest quotes the full request URL (it contains the
     /// project id) and Google's error bodies may name the project too.
     fn redact(&self, message: String) -> String {
-        let mut m = message;
-        if !self.project_id.is_empty() {
-            m = m.replace(&self.project_id, "<project>");
-        }
-        if !self.api_key.is_empty() {
-            m = m.replace(&self.api_key, "<key>");
-        }
-        m
+        redact(message, &self.project_id, &self.api_key)
     }
 
     fn map_send_err(&self, e: reqwest::Error) -> UpstreamError {
@@ -154,6 +147,23 @@ fn log_outbound(body: &Value) {
     );
 }
 
+/// `projects/<id>` → `projects/<project>` (the path form reqwest quotes;
+/// a bare id replace would also hit the word "projects" itself), and the
+/// bare key → `<key>`.
+fn redact(message: String, project_id: &str, api_key: &str) -> String {
+    let mut m = message;
+    if !project_id.is_empty() {
+        let path = format!("projects/{project_id}");
+        if m.contains(&path) {
+            m = m.replace(&path, "projects/<project>");
+        }
+    }
+    if !api_key.is_empty() {
+        m = m.replace(api_key, "<key>");
+    }
+    m
+}
+
 /// Transport failures before/while the request runs are retryable (§12.1).
 ///
 /// Classified by error TYPE, not by wording. `is_connect`/`is_timeout` miss a
@@ -163,13 +173,7 @@ fn log_outbound(body: &Value) {
 /// request-execution phase; builder errors (our own bad URL/JSON) are a
 /// different kind and stay deterministic.
 fn map_send_err(e: reqwest::Error, project_id: &str, api_key: &str) -> UpstreamError {
-    let mut message = e.to_string();
-    if !project_id.is_empty() {
-        message = message.replace(project_id, "<project>");
-    }
-    if !api_key.is_empty() {
-        message = message.replace(api_key, "<key>");
-    }
+    let message = redact(e.to_string(), project_id, api_key);
     if e.is_connect()
         || e.is_timeout()
         || e.is_request()
@@ -251,9 +255,11 @@ mod tests {
                 .into(),
         );
         assert!(!m.contains("/projects/proj/"), "{m}");
-        assert!(m.contains("/projects/<project>/"));
+        assert!(m.contains("/projects/<project>/"), "{m}");
         assert!(!m.contains("key key"));
         assert!(m.contains("<key>"));
+        // The word "projects" itself survives.
+        assert!(!m.contains("<project>s"), "{m}");
     }
 
     #[test]

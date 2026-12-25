@@ -132,7 +132,7 @@ pub fn kill_other_cores(keep: Option<u32>) -> usize {
             continue;
         };
         let text = String::from_utf8_lossy(&cmd).replace('\0', " ");
-        if is_our_core(&text) && !owned_by_another_aps2api(entry.path()) {
+        if is_our_core(&text) && !owned_by_another_aps2api(&entry.path()) {
             // The pid was read from /proc a moment ago and matched by name.
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);

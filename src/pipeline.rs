@@ -115,11 +115,7 @@ fn outcome_of(e: &UpstreamError) -> crate::nodes::health::Outcome {
 /// strategy.
 fn attempt_delay(cfg: &Config, attempt: u32, e: Option<&UpstreamError>, via_node: bool) -> u64 {
     match e {
-        Some(e)
-            if via_node && matches!(e.kind, ErrorKind::RateLimit | ErrorKind::Transport) =>
-        {
-            1
-        }
+        Some(e) if via_node && matches!(e.kind, ErrorKind::RateLimit | ErrorKind::Transport) => 1,
         _ => retry::retry_delay(&cfg.retry, attempt),
     }
 }
